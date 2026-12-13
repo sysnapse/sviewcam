@@ -116,6 +116,16 @@ impl Depacketizer {
         Self::default()
     }
 
+    /// 丟棄進行中的 FU-A 緩衝。
+    ///
+    /// RTP 序號缺口代表中間有 fragment 永遠不會到；若繼續把尾段接到殘缺的頭段上，
+    /// 產出的 NAL 長度對、內容卻壞掉（解碼器會報 `bytestream -N`），比直接丟掉這一幀更糟。
+    pub fn reset(&mut self) {
+        if self.fu.take().is_some() {
+            self.incomplete += 1;
+        }
+    }
+
     /// 餵入一個 RTP payload，回傳本包還原出的完整 NAL（可能 0 個或多個）。
     pub fn push(&mut self, payload: &[u8], timestamp: u32) -> Result<Vec<Vec<u8>>> {
         if payload.is_empty() {
@@ -213,6 +223,20 @@ mod tests {
         p2.extend_from_slice(&nal[3..]);
         let out = d.push(&p2, 7).unwrap();
         assert_eq!(out, vec![nal]);
+    }
+
+    #[test]
+    fn reset_discards_partial_fu_a_instead_of_emitting_corrupt_nal() {
+        let mut d = Depacketizer::new();
+        // start + 中間段
+        d.push(&[0x7c, 0x85, 0x65, 0xaa], 7).unwrap();
+        d.push(&[0x7c, 0x05, 0xbb], 7).unwrap();
+        // 序號缺口 → 呼叫端 reset
+        d.reset();
+        // 尾段單獨到達：沒有頭段可接，不得吐出任何 NAL
+        let out = d.push(&[0x7c, 0x45, 0xcc, 0xdd], 7).unwrap();
+        assert!(out.is_empty(), "殘缺 FU-A 不得被當成完整 NAL 送出：{out:?}");
+        assert_eq!(d.incomplete, 1);
     }
 
     #[test]
