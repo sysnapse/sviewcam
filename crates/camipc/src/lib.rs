@@ -8,11 +8,12 @@
 
 pub mod client;
 pub mod path;
+pub mod report;
 pub mod proto;
 pub mod server;
 
 pub use client::Client;
 pub use path::resolve_socket;
 pub use proto::{
-    dispatch, ErrorCode, ErrorObj, Method, Response, RpcHandler, MAX_LINE_BYTES, PROTO_VERSION,
+    dispatch, Conn, ErrorCode, ErrorObj, Method, Response, RpcHandler, MAX_LINE_BYTES, PROTO_VERSION,
 };

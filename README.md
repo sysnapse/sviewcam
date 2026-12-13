@@ -112,6 +112,8 @@ cargo run -p camctl -- snapshot --dir /tmp/rec --at -90s -o /tmp/snap.jpg --json
   最近的那個顯示幀；不是把 JPEG 本身壓成 IDR。因此時間誤差是「最近顯示幀」等級（25 fps
   約 40 ms，門檻 500 ms）。`--json` 的 `snapshot` 會帶 `actual_ms`（從 ffmpeg `showinfo`
   的 `pts_time` 解析，不是讀 stdout 的人話）與 `segment_idr_at_ms`（所屬段段首 IDR 時間）。
+  `actual_ms` 保證 ≤ `at_ms`（取不晚於要求時間的最近顯示幀）；舊版以 `-ss` seek 可能回
+  晚於 `at_ms` 的幀。
 - **exit code**：`0` 成功（含跨 gap 分檔；範圍內只要還有一個可獨立解碼的段就成功）、
   `2` 參數／環境／範圍不可得／範圍內完全沒有可獨立解碼的段、`130` 收到 SIGINT
   （會殺掉 ffmpeg child 並清掉 `.k14-*` 暫存，不留半成品）。
@@ -263,6 +265,66 @@ harness 在驗收環境跑不起來；`fixtures/gen_sview_m0.py`（重生 fixtur
 **`camd-replay` 只給測試用**：CI 沒有相機，`camd-replay` 開一個假 RTSP 端點（
 `--h264 <file>` 可餵真 Annex B 視訊，否則送確定性合成 bitstream）。正式 `camd`
 沒有 `--input` 這類旗標，正常 RTSP 路徑完全不知道它的存在。
+
+## camd IPC 匯出／截圖與取消（M3 切片 2）
+
+除了狀態查詢，`camd` 也把既有的 `camcore::export`／`camcore::snapshot` 暴露成 IPC
+方法，`camctl` 兩條通道都保留：
+
+- `camctl export --dir <資料目錄> …`：CLI 直連磁碟（切片 1 既有行為）。
+- `camctl export --ipc --socket <socket> …`：把要求送給正在錄影的 camd 執行。
+
+兩條通道對同一組輸入的輸出 **位元組等價**（`ffmpeg -c copy` 的結果相同，測試以
+`sha256sum` 三組素材、每組三輪比對）。
+
+### 新增方法
+
+| 方法 | params | result |
+| --- | --- | --- |
+| `export` | `output`（絕對路徑）、`from_ms`、`to_ms`、`force?`、`progress?` | 與 `camctl export --json` 同一物件 |
+| `snapshot` | `output`（絕對路徑）、`at_ms`、`force?`、`progress?` | 與 `camctl snapshot --json` 同一物件（`{"snapshot":{…}}`） |
+| `subscribe` | `task_id?`（省略＝目前任務） | 先串流既有事件，之後即時轉發；結束後回 `{"task_id","subscribed":true}` |
+| `cancel` | `task_id?`（省略＝目前任務） | `{"cancelled":bool,"task_id":N}` |
+
+`progress: true` 才在**發起請求的那條連線**上串流事件；預設不串流，讓一般的一次性
+`call` 不會先讀到 `event` 行。事件形狀：
+
+```json
+{"id":7,"event":"progress","task_id":7,"phase":"remux","segments_done":12,"segments_total":151,"outputs_done":0,"outputs_total":1,"out_ms":3421}
+{"id":7,"event":"state","task_id":7,"state":"done","out_ms":19021}
+```
+
+`phase` 是 `remux`（把每個段無損轉成 0 基準暫存）或 `output`（concat＋轉封裝）。
+`out_ms` 是 **任務開始以來的 host 單調毫秒**，不是串流時間；串流時間一律看
+`from_ms`／`to_ms` 與報告裡的 `t_start_ms`／`t_end_ms`。
+
+### 取消與 BUSY
+
+- `cancel` 或**發起請求的連線斷開**都會取消任務：camd 設取消旗標、25 ms 內 kill
+  ffmpeg 子程序並 `wait` 回收，`TempFiles` 清掉 concat list、zero-based remux 暫存與
+  `.part`；之後 2 秒內 `status` 可回應、下一個匯出可以照常執行。
+- 同時只允許一個長任務。忙碌時第二個 `export`／`snapshot` 立即回 `BUSY`（帶
+  `data.task_id`），不排隊；`status`／`list_segments`／`ping` 不受影響。
+- 暫存檔沿用 `.k14-<pid>-*` 前綴（`camcore` 既有命名），匯出結束或取消後目錄不留任何
+  `.k14-*`／`.concat`／`.part`。
+
+### 新錯誤碼
+
+`BUSY`、`CANCELLED`、`TASK_NOT_FOUND`；範圍錯誤仍是 `BAD_PARAMS`，並帶
+`data.available_from_ms`／`data.available_to_ms`。錯誤 JSON 與 `camctl --json` 的
+`{"error":{code,message,data?}}` 同一個形狀。
+
+### 版本互打
+
+- 新 `camctl` 打舊 `camd`：新方法回 `UNKNOWN_METHOD`，`camctl` 以 rc=2 印出原因；
+  舊方法（`status`／`list_segments`／`ping`）照常。
+- 舊 `camctl` 打新 `camd`：新舊方法都可用（協議只做加法，`PROTO_VERSION` 不變）。
+
+### `camctl --ipc` 退出碼
+
+`0` 成功；`2` 連不上／協議錯誤／camd 回 `BAD_PARAMS`／`BUSY`／`CANCELLED`；
+`130` 使用者在匯出中按 Ctrl-C（camctl 送 `cancel`、印「已取消（SIGINT）」）。
+`--json` 成功時把協議 result 原樣寫 stdout，人看的進度與警告一律走 stderr。
 
 ## 權杖紀律
 

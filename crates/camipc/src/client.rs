@@ -46,6 +46,58 @@ impl Client {
         self.send_line(&line.to_string())
     }
 
+    /// 送一個請求，期間把 `event` 行交給 `on_event`，直到真正的最終回應。
+    ///
+    /// 長任務（export／snapshot）用這個；一般請求也可以用（沒有事件時行為與
+    /// [`Client::call`] 相同）。
+    pub fn call_streaming<F>(
+        &mut self,
+        method: &str,
+        params: Value,
+        mut on_event: F,
+    ) -> std::io::Result<Response>
+    where
+        F: FnMut(Value),
+    {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = serde_json::json!({
+            "id": id,
+            "proto_version": PROTO_VERSION,
+            "method": method,
+            "params": params,
+        });
+        self.send_line_raw(&line.to_string())?;
+        loop {
+            let mut buf = String::new();
+            let read = self.stream.read_line(&mut buf)?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "camd 在回應前關閉連線",
+                ));
+            }
+            let value: Value = serde_json::from_str(buf.trim_end())
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if value.get("event").is_some() {
+                on_event(value);
+                continue;
+            }
+            let resp: Response = serde_json::from_value(value)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            return Ok(resp);
+        }
+    }
+
+    fn send_line_raw(&mut self, line: &str) -> std::io::Result<()> {
+        let mut text = line.to_string();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        self.stream.get_mut().write_all(text.as_bytes())?;
+        self.stream.get_mut().flush()
+    }
+
     /// 送原始一行並讀回應（測試壞 JSON／超長行用）。
     pub fn send_raw(&mut self, line: &str) -> std::io::Result<Response> {
         self.send_line(line)

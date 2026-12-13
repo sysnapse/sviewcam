@@ -128,6 +128,7 @@ dependencies = [
 name = "camipc"
 version = "0.1.0"
 dependencies = [
+ "camcore",
  "serde",
  "serde_json",
  "tokio",

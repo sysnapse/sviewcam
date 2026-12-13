@@ -98,8 +98,32 @@ pub struct ExportReport {
     pub warnings: Vec<String>,
 }
 
+/// 匯出進度回報的階段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportPhase {
+    /// 每完成一個段檔的零基準 remux。
+    Remux,
+    /// 每完成一個輸出檔（rename 到最終路徑）。
+    Output,
+}
+
+/// 一次進度回報；只帶計數，不帶路徑（呼叫端自己知道自己在匯出什麼）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportProgress {
+    pub phase: ExportPhase,
+    pub segments_done: usize,
+    pub segments_total: usize,
+    pub outputs_done: usize,
+    pub outputs_total: usize,
+}
+
+/// 進度回呼；在匯出執行緒上同步呼叫，實作不得阻塞太久。
+pub type ProgressCallback = Arc<dyn Fn(ExportProgress) + Send + Sync>;
+
 /// 匯出選項。
-#[derive(Debug, Clone)]
+///
+/// `progress` 是回呼，沒有 `Debug`；要印選項時自己挑欄位。
+#[derive(Clone)]
 pub struct ExportOptions {
     /// ffmpeg 執行檔（PATH 或絕對路徑）。
     pub ffmpeg: PathBuf,
@@ -107,6 +131,8 @@ pub struct ExportOptions {
     pub force: bool,
     /// SIGINT 取消旗標（由 CLI 安裝 handler；library 只讀）。
     pub cancel: Option<Arc<AtomicBool>>,
+    /// 進度回呼；`None`（預設）時行為與沒有這個欄位時完全相同。
+    pub progress: Option<ProgressCallback>,
 }
 
 impl Default for ExportOptions {
@@ -115,6 +141,7 @@ impl Default for ExportOptions {
             ffmpeg: PathBuf::from("ffmpeg"),
             force: false,
             cancel: None,
+            progress: None,
         }
     }
 }
@@ -325,6 +352,15 @@ pub fn export(
         }
     }
 
+    let segments_total: usize = runs.iter().map(|run| run.len()).sum();
+    let mut segments_done = 0usize;
+    let mut outputs_done = 0usize;
+    let notify = |progress: ExportProgress| {
+        if let Some(callback) = &options.progress {
+            callback(progress);
+        }
+    };
+
     let mut temps = TempFiles::default();
     let mut outputs = Vec::with_capacity(total);
     for (run_idx, run) in runs.iter().enumerate() {
@@ -357,6 +393,14 @@ pub fn export(
             };
             let dur_secs = (span_ms as f64 + frame_ms) / 1000.0;
             zero_based.push((dest, dur_secs));
+            segments_done += 1;
+            notify(ExportProgress {
+                phase: ExportPhase::Remux,
+                segments_done,
+                segments_total,
+                outputs_done,
+                outputs_total: total,
+            });
         }
         write_concat_list(&list, &zero_based)?;
         let mut cmd = Command::new(&options.ffmpeg);
@@ -414,6 +458,14 @@ pub fn export(
         }
         fs::rename(&tmp, final_path)?;
         temps.remove(&tmp);
+        outputs_done += 1;
+        notify(ExportProgress {
+            phase: ExportPhase::Output,
+            segments_done,
+            segments_total,
+            outputs_done,
+            outputs_total: total,
+        });
         let first = run.first().expect("run 非空");
         let last = run.last().expect("run 非空");
         let padded_before_ms = if run_idx == 0 {

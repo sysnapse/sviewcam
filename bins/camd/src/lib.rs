@@ -2,17 +2,22 @@
 //!
 //! 啟動順序固定：取單實例鎖 → [`camcore::recover`] 復原掃描（`RingWriter::open`
 //! 內含）→ bind 控制 socket → 開始拉流。控制 socket 只講 [`camipc`] 的協議 v1，
-//! 方法只有 `status`／`list_segments`／`ping`。
+//! 方法有 `status`／`list_segments`／`ping`／`export`／`snapshot`／`subscribe`／`cancel`。
 //!
 //! 時間基準：索引的 `t_start`／`t_end`（串流毫秒）是唯一權威；`uptime_ms` 與
 //! `last_frame_uptime_ms` 是 host 時間，兩者不得互換。
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use camcore::{RingConfig, RingWriter};
-use camipc::{ErrorCode, ErrorObj, Method, RpcHandler};
+use camcore::export::{
+    self, ExportOptions, ExportPhase, ExportProgress, ExportRange, ProgressCallback,
+};
+use camcore::snapshot::{self, SnapshotRequest};
+use camcore::{RingConfig, RingWriter, SegmentIndex};
+use camipc::{Conn, ErrorCode, ErrorObj, Method, RpcHandler};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,6 +25,7 @@ use tokio::net::UnixListener;
 
 pub mod lock;
 mod stream;
+mod tasks;
 mod timeline;
 
 pub use lock::{Lock, LockError};
@@ -42,6 +48,8 @@ pub struct Options {
     pub width: u32,
     /// 寫進 MKV 的視訊高。
     pub height: u32,
+    /// export／snapshot 用的 ffmpeg（預設 PATH 上的 `ffmpeg`）。
+    pub ffmpeg: PathBuf,
 }
 
 /// SIGTERM／SIGINT 的收工旗標（信號處理器只寫這個，然後主迴圈收工）。
@@ -106,6 +114,10 @@ pub struct Shared {
     pub ring: Mutex<RingWriter>,
     /// 串流時間軸（跨行程延續；`kill -9` 後重啟也不得讓時間倒退）。
     pub timeline: Mutex<timeline::TimelineClock>,
+    /// 長任務（export／snapshot）的註冊與取消。
+    pub tasks: tasks::Tasks,
+    /// export／snapshot 用的 ffmpeg。
+    pub ffmpeg: PathBuf,
 }
 
 /// 相機狀態快照。
@@ -123,6 +135,7 @@ impl Shared {
         data_dir: PathBuf,
         ring: RingWriter,
         timeline: timeline::TimelineClock,
+        ffmpeg: PathBuf,
     ) -> Self {
         Self {
             pid: std::process::id(),
@@ -137,6 +150,8 @@ impl Shared {
             }),
             ring: Mutex::new(ring),
             timeline: Mutex::new(timeline),
+            tasks: tasks::Tasks::new(),
+            ffmpeg,
         }
     }
 
@@ -151,7 +166,12 @@ struct Daemon {
 }
 
 impl RpcHandler for Daemon {
-    fn handle(&self, method: Method, params: &Value) -> Result<Value, ErrorObj> {
+    fn handle(
+        &self,
+        method: Method,
+        params: &Value,
+        conn: &Arc<Conn>,
+    ) -> Result<Value, ErrorObj> {
         match method {
             Method::Ping => Ok(json!({
                 "pong": true,
@@ -160,7 +180,15 @@ impl RpcHandler for Daemon {
             })),
             Method::Status => self.status(),
             Method::ListSegments => self.list_segments(params),
+            Method::Export => self.export(params, conn),
+            Method::Snapshot => self.snapshot(params, conn),
+            Method::Subscribe => self.subscribe(params, conn),
+            Method::Cancel => self.cancel_task(params),
         }
+    }
+
+    fn on_disconnect(&self, conn_id: u64) {
+        self.shared.tasks.cancel_for_conn(conn_id);
     }
 }
 
@@ -277,6 +305,246 @@ impl Daemon {
 
         Ok(json!({ "segments": segments, "count": segments.len(), "total": total }))
     }
+
+    /// `export`：把範圍匯出成 MP4，result 與 `camctl export --json` 同一個物件。
+    ///
+    /// 進度事件邊跑邊送（`phase=remux|output`）。發起連線斷掉時任務會被取消，
+    /// 由 `on_disconnect` 設取消旗標，子程序在 25 ms 內被 kill 並 wait。
+    fn export(&self, params: &Value, conn: &Arc<Conn>) -> Result<Value, ErrorObj> {
+        if let Some(busy) = self.shared.tasks.busy_error() {
+            return Err(busy);
+        }
+        let output = value_str(params, "output")?;
+        let output = PathBuf::from(output);
+        if !output.is_absolute() {
+            return Err(bad_params("export 的 output 必須是絕對路徑（camd 的 cwd 不是你的 cwd）"));
+        }
+        let from_ms = value_u64(params, "from_ms")?;
+        let to_ms = value_u64(params, "to_ms")?;
+        if from_ms >= to_ms {
+            return Err(bad_params(format!(
+                "from_ms（{from_ms}）必須小於 to_ms（{to_ms}）"
+            )));
+        }
+        let force = optional_bool(params, "force").unwrap_or(false);
+
+        let index = SegmentIndex::open(RingConfig::new(&self.shared.data_dir).index_path())
+            .map_err(|e| internal(&format!("開啟索引失敗：{e}")))?;
+        let (available_from, available_to) = available_range(&index)?;
+        if from_ms < available_from || to_ms > available_to {
+            return Err(bad_params(format!(
+                "要求範圍 {from_ms}..{to_ms} ms 不在可用範圍 {available_from}..{available_to} ms 內（保留窗可能已修剪）"
+            ))
+            .with_data(json!({
+                "available_from_ms": available_from,
+                "available_to_ms": available_to,
+            })));
+        }
+
+        let stream = optional_bool(params, "progress").unwrap_or(false);
+        let task = self.shared.tasks.begin(conn, stream)?;
+        let progress_task = Arc::clone(&task);
+        let progress: ProgressCallback = Arc::new(move |p: ExportProgress| {
+            progress_task.progress(
+                match p.phase {
+                    ExportPhase::Remux => "remux",
+                    ExportPhase::Output => "output",
+                },
+                p.segments_done,
+                p.segments_total,
+                p.outputs_done,
+                p.outputs_total,
+            );
+        });
+        let options = ExportOptions {
+            ffmpeg: self.shared.ffmpeg.clone(),
+            force,
+            cancel: Some(Arc::clone(&task.cancel)),
+            progress: Some(progress),
+        };
+        let result = export::export(
+            &self.shared.data_dir,
+            &index,
+            ExportRange { from_ms, to_ms },
+            &output,
+            &options,
+        );
+        let task_id = task.id;
+        self.shared.tasks.finish(task_id);
+        match result {
+            Ok(report) => {
+                task.finish(tasks::TaskState::Done);
+                Ok(camipc::report::export_report_json(&report))
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("已取消") {
+                    task.finish(tasks::TaskState::Cancelled);
+                    Err(ErrorObj::new(ErrorCode::Cancelled, message))
+                } else {
+                    task.finish(tasks::TaskState::Failed);
+                    if message.contains("ffmpeg") {
+                        Err(internal(&message))
+                    } else {
+                        Err(bad_params(message))
+                    }
+                }
+            }
+        }
+    }
+
+    /// `snapshot`：取 `at_ms` 的顯示幀寫 JPEG，result 與 `camctl snapshot --json` 同。
+    fn snapshot(&self, params: &Value, conn: &Arc<Conn>) -> Result<Value, ErrorObj> {
+        if let Some(busy) = self.shared.tasks.busy_error() {
+            return Err(busy);
+        }
+        let output = value_str(params, "output")?;
+        let output = PathBuf::from(output);
+        if !output.is_absolute() {
+            return Err(bad_params("snapshot 的 output 必須是絕對路徑（camd 的 cwd 不是你的 cwd）"));
+        }
+        let at_ms = value_u64(params, "at_ms")?;
+        let force = optional_bool(params, "force").unwrap_or(false);
+
+        let index = SegmentIndex::open(RingConfig::new(&self.shared.data_dir).index_path())
+            .map_err(|e| internal(&format!("開啟索引失敗：{e}")))?;
+        let (available_from, available_to) = available_range(&index)?;
+        if at_ms < available_from || at_ms >= available_to {
+            return Err(bad_params(format!(
+                "at_ms（{at_ms}）不在可用範圍 {available_from}..{available_to} ms 內（保留窗可能已修剪）"
+            ))
+            .with_data(json!({
+                "available_from_ms": available_from,
+                "available_to_ms": available_to,
+            })));
+        }
+
+        let stream = optional_bool(params, "progress").unwrap_or(false);
+        let task = self.shared.tasks.begin(conn, stream)?;
+        task.progress("snapshot", 0, 0, 0, 1);
+        let request = SnapshotRequest {
+            at_ms,
+            output,
+            ffmpeg: self.shared.ffmpeg.clone(),
+            force,
+            cancel: Some(Arc::clone(&task.cancel)),
+        };
+        let result = snapshot::snapshot(&index, &self.shared.data_dir, &request);
+        let task_id = task.id;
+        self.shared.tasks.finish(task_id);
+        match result {
+            Ok(report) => {
+                task.progress("snapshot", 0, 0, 1, 1);
+                task.finish(tasks::TaskState::Done);
+                Ok(camipc::report::snapshot_report_json(&report))
+            }
+            Err(error) => {
+                let message = error.to_string();
+                if message.contains("已取消") {
+                    task.finish(tasks::TaskState::Cancelled);
+                    Err(ErrorObj::new(ErrorCode::Cancelled, message))
+                } else {
+                    task.finish(tasks::TaskState::Failed);
+                    Err(bad_params(message))
+                }
+            }
+        }
+    }
+
+    /// `subscribe`：在同一條連線串流任務事件，直到終態。只做單一任務，不是 pub/sub。
+    fn subscribe(&self, params: &Value, conn: &Arc<Conn>) -> Result<Value, ErrorObj> {
+        let id = optional_u64(params, "task_id")?;
+        let task = self.shared.tasks.find(id).ok_or_else(|| {
+            ErrorObj::new(
+                ErrorCode::TaskNotFound,
+                match id {
+                    Some(id) => format!("沒有進行中的任務 task_id={id}"),
+                    None => "目前沒有進行中的任務".to_string(),
+                },
+            )
+        })?;
+
+        let (sender, receiver) = mpsc::channel();
+        task.add_subscriber(sender);
+        // 先補一份現況，避免訂閱者漏掉已發生的事件。
+        for event in task.snapshot_events() {
+            let terminal = event.get("event").and_then(Value::as_str) == Some("state");
+            if !conn.send_json(&event) {
+                return Err(internal("連線已關閉"));
+            }
+            if terminal {
+                return Ok(json!({ "task_id": task.id, "subscribed": true }));
+            }
+        }
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(500)) {
+                Ok(event) => {
+                    let terminal = event.get("event").and_then(Value::as_str) == Some("state");
+                    if !conn.send_json(&event) {
+                        break;
+                    }
+                    if terminal {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if conn.is_closed() {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(json!({ "task_id": task.id, "subscribed": true }))
+    }
+
+    /// `cancel`：取消進行中的任務（`task_id` 可省）。
+    fn cancel_task(&self, params: &Value) -> Result<Value, ErrorObj> {
+        let id = optional_u64(params, "task_id")?;
+        match self.shared.tasks.cancel(id) {
+            Some(task_id) => Ok(json!({ "cancelled": true, "task_id": task_id })),
+            None => Ok(json!({ "cancelled": false, "task_id": Value::Null })),
+        }
+    }
+}
+
+/// 索引的可用範圍（已閉合段）；沒有段回 `BAD_PARAMS`。
+fn available_range(index: &SegmentIndex) -> Result<(u64, u64), ErrorObj> {
+    let rows = index
+        .rows()
+        .map_err(|e| internal(&format!("讀索引失敗：{e}")))?;
+    let first = rows
+        .iter()
+        .filter(|row| row.closed)
+        .map(|row| row.t_start)
+        .min();
+    let last = index
+        .latest_end()
+        .ok()
+        .flatten()
+        .or_else(|| rows.iter().filter(|row| row.closed).map(|row| row.t_end).max());
+    match (first, last) {
+        (Some(from), Some(to)) if to > from => Ok((from, to)),
+        _ => Err(bad_params("索引內沒有已閉合的段，無法匯出或截圖")),
+    }
+}
+
+fn value_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, ErrorObj> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad_params(format!("{key} 必須是字串")))
+}
+
+fn value_u64(params: &Value, key: &str) -> Result<u64, ErrorObj> {
+    params
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| bad_params(format!("{key} 必須是非負整數（串流毫秒）")))
+}
+
+fn optional_bool(params: &Value, key: &str) -> Option<bool> {
+    params.get(key).and_then(Value::as_bool)
 }
 
 /// 掃資料目錄裡尚未收尾的段檔（`.mkv.part`），給 status 的 `current_segment`。
@@ -428,6 +696,7 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
         opts.dir.clone(),
         ring,
         timeline,
+        opts.ffmpeg.clone(),
     ));
     let handler: Arc<dyn RpcHandler> = Arc::new(Daemon {
         shared: Arc::clone(&shared),
