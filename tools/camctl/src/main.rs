@@ -52,9 +52,17 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct ExportArgs {
-    /// 錄影資料目錄（內含 seg-*.mkv 與 index.sqlite）
+    /// 錄影資料目錄（內含 seg-*.mkv 與 index.sqlite）；走 IPC 時不需要
     #[arg(long)]
-    dir: PathBuf,
+    dir: Option<PathBuf>,
+
+    /// 走 IPC：請 camd 匯出（camd 的 ffmpeg；輸出必須是絕對路徑或由 camctl 轉絕對）
+    #[arg(long)]
+    ipc: bool,
+
+    /// camd 控制 socket（預設依 SVCAM_SOCKET／XDG_RUNTIME_DIR／HOME 解析）
+    #[arg(long)]
+    socket: Option<PathBuf>,
 
     /// 起點，相對最後一段 t_end 的負時間（例如 -3m、-90s）
     #[arg(long, allow_hyphen_values = true)]
@@ -83,9 +91,17 @@ struct ExportArgs {
 
 #[derive(Args, Debug)]
 struct SnapshotArgs {
-    /// 錄影資料目錄（內含 seg-*.mkv 與 index.sqlite）
+    /// 錄影資料目錄（內含 seg-*.mkv 與 index.sqlite）；走 IPC 時不需要
     #[arg(long)]
-    dir: PathBuf,
+    dir: Option<PathBuf>,
+
+    /// 走 IPC：請 camd 截圖（camd 的 ffmpeg；輸出必須是絕對路徑或由 camctl 轉絕對）
+    #[arg(long)]
+    ipc: bool,
+
+    /// camd 控制 socket（預設依 SVCAM_SOCKET／XDG_RUNTIME_DIR／HOME 解析）
+    #[arg(long)]
+    socket: Option<PathBuf>,
 
     /// 目標時間，相對最後一段 t_end 的負時間（例如 -90s）
     #[arg(long, allow_hyphen_values = true)]
@@ -151,8 +167,20 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
     match cli.command {
-        Command::Export(args) => run_export(args, &flag),
-        Command::Snapshot(args) => run_snapshot(args, &flag),
+        Command::Export(args) => {
+            if args.ipc {
+                run_export_ipc(&args)
+            } else {
+                run_export(args, &flag)
+            }
+        }
+        Command::Snapshot(args) => {
+            if args.ipc {
+                run_snapshot_ipc(&args)
+            } else {
+                run_snapshot(args, &flag)
+            }
+        }
         Command::Status(args) => run_status(args),
         Command::ListSegments(args) => run_list_segments(args),
     }
@@ -342,7 +370,10 @@ fn run_list_segments(args: ListSegmentsArgs) -> ExitCode {
 }
 
 fn run_export(args: ExportArgs, flag: &Arc<AtomicBool>) -> ExitCode {
-    let index = match open_index(&args.dir) {
+    let Some(dir) = args.dir.clone() else {
+        return fail("--dir 是 CLI 模式必填（要走 camd 請加 --ipc）");
+    };
+    let index = match open_index(&dir) {
         Ok(index) => index,
         Err(e) => return fail(&e.to_string()),
     };
@@ -365,9 +396,10 @@ fn run_export(args: ExportArgs, flag: &Arc<AtomicBool>) -> ExitCode {
         ffmpeg: args.ffmpeg,
         force: args.force,
         cancel: Some(flag.clone()),
+        progress: None,
     };
     match export::export(
-        &args.dir,
+        &dir,
         &index,
         ExportRange { from_ms, to_ms },
         &args.output,
@@ -382,37 +414,7 @@ fn run_export(args: ExportArgs, flag: &Arc<AtomicBool>) -> ExitCode {
                 eprintln!("export: {w}");
             }
             if args.json {
-                let json = serde_json::json!({
-                    "anchor_ms": report.anchor_ms,
-                    "available": {
-                        "first_t_start_ms": report.available_from_ms,
-                        "last_t_end_ms": report.available_to_ms,
-                    },
-                    "range": {
-                        "from_ms": report.from_ms,
-                        "to_ms": report.to_ms,
-                    },
-                    "outputs": report.outputs.iter().map(|o| serde_json::json!({
-                        "path": o.path,
-                        "t_start_ms": o.t_start_ms,
-                        "t_end_ms": o.t_end_ms,
-                        "padded_before_ms": o.padded_before_ms,
-                        "padded_after_ms": o.padded_after_ms,
-                        "segments": o.segments,
-                    })).collect::<Vec<_>>(),
-                    "gaps": report.gaps.iter().map(|g| serde_json::json!({
-                        "at_ms": g.at_ms,
-                        "gap_ms": g.gap_ms,
-                        "prev_segment": g.prev_segment,
-                        "next_segment": g.next_segment,
-                        "detail": g.detail,
-                    })).collect::<Vec<_>>(),
-                    "excluded_segments": report.excluded_segments.iter().map(|e| serde_json::json!({
-                        "id": e.id,
-                        "reason": e.reason,
-                    })).collect::<Vec<_>>(),
-                    "warnings": report.warnings,
-                });
+                let json = camipc::report::export_report_json(&report);
                 println!("{}", serde_json::to_string_pretty(&json).unwrap());
             } else {
                 for o in &report.outputs {
@@ -433,7 +435,10 @@ fn run_export(args: ExportArgs, flag: &Arc<AtomicBool>) -> ExitCode {
 }
 
 fn run_snapshot(args: SnapshotArgs, flag: &Arc<AtomicBool>) -> ExitCode {
-    let index = match open_index(&args.dir) {
+    let Some(dir) = args.dir.clone() else {
+        return fail("--dir 是 CLI 模式必填（要走 camd 請加 --ipc）");
+    };
+    let index = match open_index(&dir) {
         Ok(index) => index,
         Err(e) => return fail(&e.to_string()),
     };
@@ -454,20 +459,10 @@ fn run_snapshot(args: SnapshotArgs, flag: &Arc<AtomicBool>) -> ExitCode {
         force: args.force,
         cancel: Some(flag.clone()),
     };
-    match snapshot::snapshot(&index, &args.dir, &request) {
+    match snapshot::snapshot(&index, &dir, &request) {
         Ok(report) => {
             if args.json {
-                let json = serde_json::json!({
-                    "snapshot": {
-                        "at_ms": report.at_ms,
-                        "actual_ms": report.actual_ms,
-                        "path": report.path,
-                        "segment": report.segment,
-                        "segment_idr_at_ms": report.segment_idr_at_ms,
-                        "width": report.width,
-                        "height": report.height,
-                    }
-                });
+                let json = camipc::report::snapshot_report_json(&report);
                 println!("{}", serde_json::to_string_pretty(&json).unwrap());
             } else {
                 println!("{}", report.path.display());
@@ -550,5 +545,228 @@ mod tests {
         assert!(parse_offset("-3d").is_err());
         assert!(parse_offset("--3m").is_err());
         assert!(parse_offset("-").is_err());
+    }
+}
+
+/// 連上 camd，回（客戶端, socket 路徑）；錯誤一律 exit 2 並印出解析到的路徑。
+fn ipc_connect(socket: Option<PathBuf>) -> Result<(Client, PathBuf), ExitCode> {
+    let path = match resolve_socket(socket.as_deref()) {
+        Ok(path) => path,
+        Err(message) => {
+            eprintln!("錯誤：{message}");
+            return Err(ExitCode::from(2));
+        }
+    };
+    match Client::connect(&path) {
+        Ok(client) => Ok((client, path)),
+        Err(e) => {
+            eprintln!("錯誤：連不上 camd（socket: {}）：{e}", path.display());
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+/// IPC 錯誤：`--json` 印 `{"error":{code,message,data?}}` 到 stdout，人看訊息走 stderr。
+fn ipc_error(json_mode: bool, error: &camipc::ErrorObj) -> ExitCode {
+    if json_mode {
+        let value = json!({ "error": error });
+        if let Ok(text) = serde_json::to_string_pretty(&value) {
+            println!("{text}");
+        }
+    } else {
+        eprintln!("錯誤：camd 回 {}：{}", error.code.as_str(), error.message);
+        if let Some(data) = &error.data {
+            eprintln!("camd: {data}");
+        }
+    }
+    ExitCode::from(2)
+}
+
+/// camd 跑在自己的 cwd，相對路徑一定要先轉絕對路徑。
+fn absolute_output(path: &std::path::Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("取目前目錄失敗：{e}"))?;
+    Ok(cwd.join(path))
+}
+
+/// 相對時間的錨點：camd 的 `status.recording.latest_end_ms`。
+fn ipc_anchor(client: &mut Client) -> Result<u64, ExitCode> {
+    let response = match client.call("status", json!({})) {
+        Ok(response) => response,
+        Err(e) => {
+            eprintln!("錯誤：與 camd 通訊失敗：{e}");
+            return Err(ExitCode::from(2));
+        }
+    };
+    let result = match camipc::client::into_result(response) {
+        Ok(result) => result,
+        Err(error) => return Err(ipc_error(false, &error)),
+    };
+    result["recording"]["latest_end_ms"]
+        .as_u64()
+        .ok_or_else(|| {
+            eprintln!("錯誤：camd 的索引內沒有已閉合的段，無法換算相對時間");
+            ExitCode::from(2)
+        })
+}
+
+fn run_export_ipc(args: &ExportArgs) -> ExitCode {
+    let (mut client, path) = match ipc_connect(args.socket.clone()) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    let anchor = match ipc_anchor(&mut client) {
+        Ok(anchor) => anchor,
+        Err(code) => return code,
+    };
+    let (from_off, to_off) = match (parse_offset(&args.from), parse_offset(&args.to)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(e), _) | (_, Err(e)) => return fail(&e),
+    };
+    let (Some(from_ms), Some(to_ms)) = (anchor.checked_sub(from_off), anchor.checked_sub(to_off)) else {
+        return fail("相對時間超出可表示的範圍");
+    };
+    let output = match absolute_output(&args.output) {
+        Ok(output) => output,
+        Err(e) => return fail(&e),
+    };
+    let params = json!({
+        "output": output.to_string_lossy(),
+        "from_ms": from_ms,
+        "to_ms": to_ms,
+        "force": args.force,
+        "progress": true,
+    });
+    let json_mode = args.json;
+    // IPC 模式下 Ctrl-C 不會讓 camd 知道：另開一條連線送 `cancel`，再讓原本的
+    // `call_streaming` 收到 CANCELLED 錯誤。`task_id` 從第一個 progress 事件取得。
+    let task_id = Arc::new(std::sync::Mutex::new(None::<u64>));
+    let finished = Arc::new(AtomicBool::new(false));
+    let watch_socket = path.clone();
+    let watch_task = task_id.clone();
+    let watch_finished = finished.clone();
+    let watcher = std::thread::spawn(move || {
+        while !watch_finished.load(Ordering::SeqCst) {
+            if CANCEL_FLAG.get().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                let id = *watch_task.lock().unwrap();
+                if let Ok(mut cancel_client) = Client::connect(&watch_socket) {
+                    // 還沒有 progress 事件時沒有 task_id：不帶 id 代表取消「目前任務」。
+                    let params = match id {
+                        Some(id) => json!({ "task_id": id }),
+                        None => json!({}),
+                    };
+                    let _ = cancel_client.call("cancel", params);
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+    let task_id_sink = task_id.clone();
+    let response = client.call_streaming("export", params, |event| {
+        if let Some(id) = event.get("task_id").and_then(Value::as_u64) {
+            *task_id_sink.lock().unwrap() = Some(id);
+        }
+        if json_mode {
+            return;
+        }
+        let phase = event.get("phase").and_then(Value::as_str).unwrap_or("?");
+        let segments_done = event
+            .get("segments_done")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let segments_total = event
+            .get("segments_total")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let outputs_done = event
+            .get("outputs_done")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let outputs_total = event
+            .get("outputs_total")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        eprintln!(
+            "export: {phase} 段 {segments_done}/{segments_total}、輸出 {outputs_done}/{outputs_total}（{} ms）",
+            event.get("out_ms").and_then(Value::as_u64).unwrap_or(0)
+        );
+    });
+    finished.store(true, Ordering::SeqCst);
+    let _ = watcher.join();
+    let response = match response {
+        Ok(response) => response,
+        Err(e) => {
+            eprintln!("錯誤：與 camd 通訊失敗（socket: {}）：{e}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+    match camipc::client::into_result(response) {
+        Ok(result) => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            } else if let Some(outputs) = result["outputs"].as_array() {
+                for output in outputs {
+                    if let Some(path) = output["path"].as_str() {
+                        println!("{path}");
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            if CANCEL_FLAG.get().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                eprintln!("錯誤：已取消（SIGINT）");
+                return ExitCode::from(130);
+            }
+            ipc_error(args.json, &error)
+        }
+    }
+}
+
+fn run_snapshot_ipc(args: &SnapshotArgs) -> ExitCode {
+    let (mut client, path) = match ipc_connect(args.socket.clone()) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    let anchor = match ipc_anchor(&mut client) {
+        Ok(anchor) => anchor,
+        Err(code) => return code,
+    };
+    let offset = match parse_offset(&args.at) {
+        Ok(offset) => offset,
+        Err(e) => return fail(&e),
+    };
+    let Some(at_ms) = anchor.checked_sub(offset) else {
+        return fail("相對時間超出可表示的範圍");
+    };
+    let output = match absolute_output(&args.output) {
+        Ok(output) => output,
+        Err(e) => return fail(&e),
+    };
+    let params = json!({
+        "output": output.to_string_lossy(),
+        "at_ms": at_ms,
+        "force": args.force,
+    });
+    let response = match client.call("snapshot", params) {
+        Ok(response) => response,
+        Err(e) => {
+            eprintln!("錯誤：與 camd 通訊失敗（socket: {}）：{e}", path.display());
+            return ExitCode::from(2);
+        }
+    };
+    match camipc::client::into_result(response) {
+        Ok(result) => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&result).unwrap());
+            } else if let Some(path) = result["snapshot"]["path"].as_str() {
+                println!("{path}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => ipc_error(args.json, &error),
     }
 }
