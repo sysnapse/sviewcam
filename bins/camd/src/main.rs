@@ -12,7 +12,7 @@ use clap::Parser;
     name = "camd",
     about = "SViewCam 常駐服務（M3 切片 1）",
     version,
-    after_help = "控制 socket：--socket > $SVCAM_SOCKET > $XDG_RUNTIME_DIR/sviewcam/camd.sock\n> $HOME/.local/state/sviewcam/camd.sock；協議 v1（status／list_segments／ping）。"
+    after_help = "控制 socket：--socket > $SVCAM_SOCKET > $XDG_RUNTIME_DIR/sviewcam/camd.sock\n> $HOME/.local/state/sviewcam/camd.sock；協議 v1（status／list_segments／ping／export／snapshot／subscribe／cancel）。"
 )]
 struct Args {
     /// 錄影資料目錄（段檔與 index.sqlite）
@@ -42,6 +42,10 @@ struct Args {
     /// 寫進 MKV 的視訊高
     #[arg(long, default_value_t = 1440)]
     height: u32,
+
+    /// export／snapshot 用的 ffmpeg（預設 PATH 上的 ffmpeg）
+    #[arg(long, default_value = "ffmpeg")]
+    ffmpeg: PathBuf,
 }
 
 fn main() -> ExitCode {
@@ -67,6 +71,7 @@ fn main() -> ExitCode {
         retention_minutes: args.retain_minutes,
         width: args.width,
         height: args.height,
+        ffmpeg: args.ffmpeg,
     };
 
     match runtime.block_on(camd::run(options)) {
