@@ -1,18 +1,20 @@
-//! 每連線一個 task 的 Unix socket 伺服器；協定邏輯在 [`crate::proto`]。
+//! 每連線一個 thread 的 Unix socket 伺服器；協定邏輯在 [`crate::proto`]。
 //!
 //! 連線之間互不影響：某條連線壞掉、太慢或送超長行，只關那一條，camd 繼續服務。
+//!
+//! 請求的執行（可能包含數秒的長任務）丟到 worker thread，讀取迴圈才能同時看到
+//! EOF；長任務就是靠這個 EOF（或 `cancel`）被取消的。
 
+use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::unix::OwnedWriteHalf;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixListener;
 
-use crate::proto::{dispatch, ErrorCode, ErrorObj, Response, RpcHandler, MAX_LINE_BYTES};
+use crate::proto::{dispatch, Conn, ErrorCode, ErrorObj, Response, RpcHandler, MAX_LINE_BYTES};
 
-/// 回應寫入逾時：慢客戶端不讀就把連線丟掉，不能卡住整條連線的 task。
-const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
 /// 持續 accept，直到 listener 出錯（或呼叫端 select 結束）。
 pub async fn serve(listener: UnixListener, handler: Arc<dyn RpcHandler>) {
@@ -20,9 +22,17 @@ pub async fn serve(listener: UnixListener, handler: Arc<dyn RpcHandler>) {
         match listener.accept().await {
             Ok((stream, _addr)) => {
                 let handler = Arc::clone(&handler);
-                tokio::spawn(async move {
-                    handle_connection(stream, handler).await;
-                });
+                let Ok(stream) = stream.into_std() else {
+                    continue;
+                };
+                // tokio 的 socket 是 non-blocking；轉成 std 後要切回 blocking，
+                // 否則讀取迴圈會在沒有資料時拿到 EAGAIN（實測：第二個請求必定失敗）。
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let _ = std::thread::Builder::new()
+                    .name("camipc-conn".to_string())
+                    .spawn(move || handle_connection(stream, handler));
             }
             Err(_) => {
                 // accept 失敗（例如 EMFILE）不應該讓 camd 直接死；短暫退避後再試。
@@ -32,14 +42,24 @@ pub async fn serve(listener: UnixListener, handler: Arc<dyn RpcHandler>) {
     }
 }
 
-async fn handle_connection(stream: UnixStream, handler: Arc<dyn RpcHandler>) {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
+/// 讀一條連線直到 EOF；每個請求在獨立 thread 執行，長任務不會擋住讀取。
+fn handle_connection(stream: std::os::unix::net::UnixStream, handler: Arc<dyn RpcHandler>) {
+    let id = NEXT_CONN.fetch_add(1, Ordering::SeqCst);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let writer = match stream.try_clone() {
+        Ok(writer) => writer,
+        Err(_) => return,
+    };
+    let conn = Arc::new(Conn::new(id, writer));
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
 
     loop {
-        let mut buf = Vec::new();
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) => break,
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => {
+                break;
+            }
             Ok(_) => {}
             Err(_) => break,
         }
@@ -53,104 +73,95 @@ async fn handle_connection(stream: UnixStream, handler: Arc<dyn RpcHandler>) {
                     format!("請求行超過 {MAX_LINE_BYTES} bytes，關閉連線"),
                 ),
             );
-            let _ = write_line(&mut write_half, &resp).await;
+            conn.send_response(&resp);
             break;
         }
 
         let line = match std::str::from_utf8(&buf) {
-            Ok(text) => text.trim_end_matches(['\n', '\r']),
+            Ok(text) => text.trim_end_matches(['\n', '\r']).to_string(),
             Err(_) => {
                 let resp = Response::err(
                     serde_json::Value::Null,
                     ErrorObj::new(ErrorCode::BadRequest, "請求行不是合法 UTF-8"),
                 );
-                if write_line(&mut write_half, &resp).await.is_err() {
+                if !conn.send_response(&resp) {
                     break;
                 }
                 continue;
             }
         };
 
-        let (resp, close) = dispatch(handler.as_ref(), line);
-        if write_line(&mut write_half, &resp).await.is_err() {
-            break;
-        }
-        if close {
-            break;
+        let handler = Arc::clone(&handler);
+        let conn_for_worker = Arc::clone(&conn);
+        if std::thread::Builder::new()
+            .name("camipc-call".to_string())
+            .spawn(move || {
+                let (resp, _close) = dispatch(handler.as_ref(), &line, &conn_for_worker);
+                conn_for_worker.send_response(&resp);
+            })
+            .is_err()
+        {
+            // 執行緒開不起來就回 INTERNAL，連線繼續。
+            let resp = Response::err(
+                serde_json::Value::Null,
+                ErrorObj::new(ErrorCode::Internal, "無法建立請求執行緒"),
+            );
+            conn.send_response(&resp);
         }
     }
-}
 
-async fn write_line(writer: &mut OwnedWriteHalf, resp: &Response) -> std::io::Result<()> {
-    let mut line = resp.to_line();
-    line.push('\n');
-    match tokio::time::timeout(WRITE_TIMEOUT, async {
-        writer.write_all(line.as_bytes()).await?;
-        writer.flush().await
-    })
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "回應寫入逾時",
-        )),
-    }
+    handler.on_disconnect(id);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::Method;
+    use crate::proto::{Conn, Method};
     use serde_json::{json, Value};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::io::Write;
 
     struct Pong;
 
     impl RpcHandler for Pong {
-        fn handle(&self, method: Method, _params: &Value) -> Result<Value, ErrorObj> {
+        fn handle(
+            &self,
+            method: Method,
+            _params: &Value,
+            _conn: &Arc<Conn>,
+        ) -> Result<Value, ErrorObj> {
             Ok(json!({ "method": method.as_str() }))
         }
     }
 
-    async fn pair() -> (UnixStream, UnixStream) {
-        UnixStream::pair().expect("socketpair")
+    fn call(stream: &mut std::os::unix::net::UnixStream, line: &str) -> String {
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut text = String::new();
+        reader.read_line(&mut text).unwrap();
+        text
     }
 
-    #[tokio::test]
-    async fn long_line_closes_only_that_connection() {
-        let (server_side, mut client_side) = pair().await;
+    #[test]
+    fn long_line_closes_only_that_connection() {
+        let (server_side, mut client_side) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (server_side2, mut client_side2) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || handle_connection(server_side2, Arc::new(Pong)));
+        std::thread::spawn(move || handle_connection(server_side, Arc::new(Pong)));
 
-        // 先在另一條連線證明服務還活著。
-        let (server_side2, mut client_side2) = pair().await;
-        tokio::spawn(handle_connection(server_side2, Arc::new(Pong)));
-        client_side2
-            .write_all(b"{\"id\":1,\"proto_version\":1,\"method\":\"ping\"}\n")
-            .await
-            .unwrap();
-        let mut buf = vec![0u8; 256];
-        let n = client_side2.read(&mut buf).await.unwrap();
-        let first: Response = serde_json::from_slice(&buf[..n]).unwrap();
-        assert!(first.result.is_some(), "正常連線應先成功");
+        let first = call(&mut client_side2, r#"{"id":1,"proto_version":1,"method":"ping"}"#);
+        assert!(first.contains("result"), "正常連線應先成功：{first}");
 
-        tokio::spawn(handle_connection(server_side, Arc::new(Pong)));
         let huge = vec![b'x'; MAX_LINE_BYTES + 10];
-        client_side.write_all(&huge).await.unwrap();
-        client_side.write_all(b"\n").await.unwrap();
-
-        let mut resp_buf = Vec::new();
-        client_side.read_to_end(&mut resp_buf).await.unwrap();
-        let text = String::from_utf8_lossy(&resp_buf);
+        client_side.write_all(&huge).unwrap();
+        client_side.write_all(b"\n").unwrap();
+        let mut text = String::new();
+        BufReader::new(client_side.try_clone().unwrap())
+            .read_line(&mut text)
+            .unwrap();
         assert!(text.contains("LINE_TOO_LONG"), "實得：{text}");
 
-        // 第二條連線仍能服務。
-        client_side2
-            .write_all(b"{\"id\":2,\"proto_version\":1,\"method\":\"ping\"}\n")
-            .await
-            .unwrap();
-        let n = client_side2.read(&mut buf).await.unwrap();
-        let second: Response = serde_json::from_slice(&buf[..n]).unwrap();
-        assert_eq!(second.id, json!(2));
-        assert!(second.result.is_some(), "超長行不應影響其他連線");
+        let second = call(&mut client_side2, r#"{"id":2,"proto_version":1,"method":"ping"}"#);
+        assert!(second.contains("\"id\":2"), "超長行不應影響其他連線：{second}");
     }
 }

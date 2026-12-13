@@ -7,6 +7,10 @@
 //! 回應含 `id` 與 `result` 或 `error`。`proto_version` 在 method dispatch **之前**
 //! 檢查，`ping` 也一樣，沒有例外。
 
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -32,6 +36,12 @@ pub enum ErrorCode {
     LineTooLong,
     /// camd 內部錯誤（例如索引讀取失敗）。
     Internal,
+    /// 已有另一個長任務在跑（export／snapshot 同時只允許一個）。
+    Busy,
+    /// 長任務被 `cancel` 或發起連線中斷而取消。
+    Cancelled,
+    /// `subscribe`／`cancel` 指定的 `task_id` 不存在。
+    TaskNotFound,
 }
 
 impl ErrorCode {
@@ -44,6 +54,9 @@ impl ErrorCode {
             Self::ProtoVersion => "PROTO_VERSION",
             Self::LineTooLong => "LINE_TOO_LONG",
             Self::Internal => "INTERNAL",
+            Self::Busy => "BUSY",
+            Self::Cancelled => "CANCELLED",
+            Self::TaskNotFound => "TASK_NOT_FOUND",
         }
     }
 }
@@ -105,12 +118,16 @@ impl Response {
     }
 }
 
-/// 支援的方法。只有這三個；`subscribe` 等未列入。
+/// 支援的方法。M3 切片 2 起加入 export／snapshot／subscribe／cancel。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Status,
     ListSegments,
     Ping,
+    Export,
+    Snapshot,
+    Subscribe,
+    Cancel,
 }
 
 impl Method {
@@ -119,6 +136,10 @@ impl Method {
             "status" => Some(Self::Status),
             "list_segments" => Some(Self::ListSegments),
             "ping" => Some(Self::Ping),
+            "export" => Some(Self::Export),
+            "snapshot" => Some(Self::Snapshot),
+            "subscribe" => Some(Self::Subscribe),
+            "cancel" => Some(Self::Cancel),
             _ => None,
         }
     }
@@ -128,13 +149,89 @@ impl Method {
             Self::Status => "status",
             Self::ListSegments => "list_segments",
             Self::Ping => "ping",
+            Self::Export => "export",
+            Self::Snapshot => "snapshot",
+            Self::Subscribe => "subscribe",
+            Self::Cancel => "cancel",
         }
+    }
+}
+
+/// 一條控制連線的寫入端；長任務用它送 progress 事件。
+///
+/// 事件與一般回應一樣是「一行一個 JSON」，靠 `event` 欄位區分。寫入失敗只標記
+/// 這條連線已關閉，不影響 camd 或其他連線。
+pub struct Conn {
+    pub id: u64,
+    writer: Option<Mutex<std::os::unix::net::UnixStream>>,
+    closed: AtomicBool,
+}
+
+impl Conn {
+    pub fn new(id: u64, writer: std::os::unix::net::UnixStream) -> Self {
+        Self {
+            id,
+            writer: Some(Mutex::new(writer)),
+            closed: AtomicBool::new(false),
+        }
+    }
+
+    /// 測試用的空連線：`send_json` 永遠回 `false`。
+    pub fn detached(id: u64) -> Self {
+        Self {
+            id,
+            writer: None,
+            closed: AtomicBool::new(true),
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// 送一行 JSON；回傳是否真的寫出去了。失敗就標記關閉。
+    pub fn send_json(&self, value: &Value) -> bool {
+        let text = match serde_json::to_string(value) {
+            Ok(text) => text,
+            Err(_) => return false,
+        };
+        self.send_raw(&text)
+    }
+
+    fn send_raw(&self, text: &str) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let Some(writer) = &self.writer else {
+            return false;
+        };
+        let Ok(mut writer) = writer.lock() else {
+            self.closed.store(true, Ordering::SeqCst);
+            return false;
+        };
+        let result = writer
+            .write_all(text.as_bytes())
+            .and_then(|_| writer.write_all(b"\n"))
+            .and_then(|_| writer.flush());
+        if result.is_err() {
+            self.closed.store(true, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    pub fn send_response(&self, resp: &Response) -> bool {
+        self.send_raw(&resp.to_line())
     }
 }
 
 /// camd 端要實作的 domain 邏輯；版本檢查與錯誤包裝由 [`dispatch`] 負責。
 pub trait RpcHandler: Send + Sync {
-    fn handle(&self, method: Method, params: &Value) -> Result<Value, ErrorObj>;
+    fn handle(&self, method: Method, params: &Value, conn: &std::sync::Arc<Conn>)
+        -> Result<Value, ErrorObj>;
+
+    /// 連線結束（EOF 或錯誤）時呼叫；camd 用它取消該連線發起的長任務。
+    fn on_disconnect(&self, _conn_id: u64) {}
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,7 +246,11 @@ struct RawRequest {
 /// 處理一行請求，回傳（回應, 是否關閉連線）。
 ///
 /// 版本檢查在 dispatch 之前；`LIST_SEGMENTS` 之類的參數檢查由 handler 做。
-pub fn dispatch(handler: &dyn RpcHandler, line: &str) -> (Response, bool) {
+pub fn dispatch(
+    handler: &dyn RpcHandler,
+    line: &str,
+    conn: &std::sync::Arc<Conn>,
+) -> (Response, bool) {
     let raw: RawRequest = match serde_json::from_str(line) {
         Ok(raw) => raw,
         Err(e) => {
@@ -215,7 +316,7 @@ pub fn dispatch(handler: &dyn RpcHandler, line: &str) -> (Response, bool) {
         }
     };
 
-    match handler.handle(method, &raw.params) {
+    match handler.handle(method, &raw.params, conn) {
         Ok(result) => (Response::ok(id, result), false),
         Err(error) => (Response::err(id, error), false),
     }
@@ -228,14 +329,23 @@ mod tests {
     struct Echo;
 
     impl RpcHandler for Echo {
-        fn handle(&self, method: Method, _params: &Value) -> Result<Value, ErrorObj> {
+        fn handle(
+            &self,
+            method: Method,
+            _params: &Value,
+            _conn: &std::sync::Arc<Conn>,
+        ) -> Result<Value, ErrorObj> {
             Ok(json!({ "method": method.as_str() }))
         }
     }
 
+    fn conn() -> std::sync::Arc<Conn> {
+        std::sync::Arc::new(Conn::detached(1))
+    }
+
     #[test]
     fn version_check_runs_before_ping() {
-        let (resp, close) = dispatch(&Echo, r#"{"id":1,"proto_version":99,"method":"ping"}"#);
+        let (resp, close) = dispatch(&Echo, r#"{"id":1,"proto_version":99,"method":"ping"}"#, &conn());
         assert!(!close);
         assert_eq!(resp.id, json!(1));
         let err = resp.error.unwrap();
@@ -245,19 +355,28 @@ mod tests {
 
     #[test]
     fn missing_version_is_bad_request() {
-        let (resp, _) = dispatch(&Echo, r#"{"id":2,"method":"status"}"#);
+        let (resp, _) = dispatch(&Echo, r#"{"id":2,"method":"status"}"#, &conn());
         assert_eq!(resp.error.unwrap().code, ErrorCode::BadRequest);
     }
 
     #[test]
     fn unknown_method_is_structured_error() {
-        let (resp, _) = dispatch(&Echo, r#"{"id":3,"proto_version":1,"method":"subscribe"}"#);
+        let (resp, _) = dispatch(&Echo, r#"{"id":3,"proto_version":1,"method":"reboot"}"#, &conn());
         assert_eq!(resp.error.unwrap().code, ErrorCode::UnknownMethod);
     }
 
     #[test]
+    fn m3_slice2_methods_are_known() {
+        for method in ["export", "snapshot", "subscribe", "cancel"] {
+            let line = format!(r#"{{"id":9,"proto_version":1,"method":"{method}"}}"#);
+            let (resp, _) = dispatch(&Echo, &line, &conn());
+            assert!(resp.error.is_none(), "{method} 應可 dispatch：{resp:?}");
+        }
+    }
+
+    #[test]
     fn malformed_json_keeps_connection_open() {
-        let (resp, close) = dispatch(&Echo, "{not json");
+        let (resp, close) = dispatch(&Echo, "{not json", &conn());
         assert_eq!(resp.id, Value::Null);
         assert_eq!(resp.error.unwrap().code, ErrorCode::BadRequest);
         assert!(!close);
@@ -265,7 +384,7 @@ mod tests {
 
     #[test]
     fn valid_request_reaches_handler() {
-        let (resp, _) = dispatch(&Echo, r#"{"id":"a","proto_version":1,"method":"ping"}"#);
+        let (resp, _) = dispatch(&Echo, r#"{"id":"a","proto_version":1,"method":"ping"}"#, &conn());
         assert_eq!(resp.id, json!("a"));
         assert_eq!(resp.result.unwrap(), json!({ "method": "ping" }));
         assert!(resp.error.is_none());
