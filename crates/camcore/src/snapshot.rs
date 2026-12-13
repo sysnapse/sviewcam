@@ -129,7 +129,14 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
 
     let tmp = parent.join(format!(".k14-{}-snapshot.tmp", std::process::id()));
     let _guard = TempFile(tmp.clone());
-    // 時間剛好落在 t_end 時取最後一個可解碼的毫秒，避免 -ss 指到檔尾。
+    // 段檔的 EOF 邊界是「下一個 IDR 的時間」，最後一幀仍在段內，所以偏移用
+    // `at - t_start`，並在 `t_end` 附近退 1 ms，避免指到檔尾。
+    //
+    // 不用 `-ss`：MKV 的 segment start_time 不是 0，`-ss` 當輸入／輸出選項在
+    // 「相對／絕對」上會不一致（實測 seek 到 4.002 s 的段直接 0 幀、exit 0）。
+    // 這裡改用 `select=lte(t,偏移)` 在輸出時間軸上挑「不晚於 at」的所有幀，
+    // 搭配 `-update 1` 覆寫同一個檔，最後留下的就是 at 或之前最近的一幀；
+    // 解碼整個段（≤16 秒）換取確定性。
     let offset = req
         .at_ms
         .saturating_sub(row.t_start)
@@ -141,15 +148,14 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
         .arg("-loglevel")
         .arg("info")
         .arg("-y")
-        .arg("-copyts")
-        .arg("-ss")
-        .arg(format!("{offset_secs:.3}"))
         .arg("-i")
         .arg(dir.join(&row.name))
-        .arg("-frames:v")
-        .arg("1")
         .arg("-vf")
-        .arg("showinfo")
+        .arg(format!("select=lte(t\\,{offset_secs:.3}),showinfo"))
+        .arg("-vsync")
+        .arg("0")
+        .arg("-update")
+        .arg("1")
         .arg("-q:v")
         .arg("2")
         .arg("-f")
@@ -163,11 +169,16 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
         )));
     }
     if !tmp.exists() {
-        return Err(Error::Export("ffmpeg 回報成功但沒有輸出 JPEG".into()));
+        return Err(Error::Export(format!(
+            "ffmpeg 回報成功但沒有輸出 JPEG（offset={offset_secs:.3}，段首={}，stderr：{}）",
+            row.t_start,
+            tail(&out.stderr)
+        )));
     }
-    let actual_ms = parse_pts_time(&out.stderr).ok_or_else(|| {
+    let pts_ms = parse_pts_time(&out.stderr).ok_or_else(|| {
         Error::Export("ffmpeg showinfo 沒有 pts_time，無法確認實際截圖時間".into())
     })?;
+    let actual_ms = row.t_start + pts_ms;
     let bytes = fs::read(&tmp)?;
     let (width, height) = jpeg_dimensions(&bytes)
         .ok_or_else(|| Error::Export("無法從 JPEG 標頭讀出尺寸".into()))?;
@@ -241,7 +252,8 @@ fn tail(stderr: &[u8]) -> String {
 
 fn parse_pts_time(stderr: &[u8]) -> Option<u64> {
     let text = String::from_utf8_lossy(stderr);
-    for line in text.lines() {
+    // `-update 1` 會依序覆寫同一個檔，留下的影像是最後一個 pts；所以取最後一筆。
+    for line in text.lines().rev() {
         if let Some(pos) = line.find("pts_time:") {
             let rest = &line[pos + "pts_time:".len()..];
             let token: String = rest
