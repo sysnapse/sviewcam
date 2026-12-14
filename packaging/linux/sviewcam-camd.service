@@ -1,0 +1,12 @@
+[Unit]
+Description=SViewCam 常駐錄影（camd）
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=@EXEC_START@
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
