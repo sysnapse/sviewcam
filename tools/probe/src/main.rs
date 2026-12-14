@@ -136,7 +136,7 @@ async fn main() -> std::process::ExitCode {
         Event::Reconnected { after_ms, gap_ms } => {
             println!("[{}] 已重連完成 t+{after_ms}ms（空窗 {gap_ms}ms）", stamp())
         }
-        Event::ConnectFailed { attempt, error } => {
+        Event::ConnectFailed { attempt, error, .. } => {
             println!("[{}] 第 {attempt} 次連線失敗：{error}", stamp())
         }
         Event::Finished { reason } => println!("[{}] 結束：{reason}", stamp()),

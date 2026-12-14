@@ -213,7 +213,7 @@ pub enum Event {
     Playing { session: String, sprop_sets: usize },
     Rst { at_ms: u64, reason: String, class: RstClass },
     Reconnected { after_ms: u64, gap_ms: u64 },
-    ConnectFailed { attempt: u32, error: String },
+    ConnectFailed { attempt: u32, error: String, retry_in_ms: u64 },
     Finished { reason: String },
 }
 
@@ -318,7 +318,11 @@ pub async fn run(
             Err(e) => {
                 rep.connect_failures += 1;
                 rep.errors.push(format!("connect: {e}"));
-                on_event(Event::ConnectFailed { attempt, error: e.to_string() });
+                on_event(Event::ConnectFailed {
+                    attempt,
+                    error: e.to_string(),
+                    retry_in_ms: backoff.as_millis() as u64,
+                });
                 clock.sleep(backoff).await;
                 backoff = next_backoff(backoff, &cfg.reconnect);
                 continue;
@@ -336,7 +340,11 @@ pub async fn run(
             Err(e) => {
                 rep.connect_failures += 1;
                 rep.errors.push(format!("handshake: {e}"));
-                on_event(Event::ConnectFailed { attempt, error: e.to_string() });
+                on_event(Event::ConnectFailed {
+                    attempt,
+                    error: e.to_string(),
+                    retry_in_ms: backoff.as_millis() as u64,
+                });
                 let _ = link.close().await;
                 clock.sleep(backoff).await;
                 backoff = next_backoff(backoff, &cfg.reconnect);
@@ -619,4 +627,26 @@ pub async fn run(
     rep.finished = finished.clone();
     on_event(Event::Finished { reason: finished });
     rep
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_sequence_matches_logged_retry_and_caps_at_max() {
+        let policy = ReconnectPolicy {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+            factor: 2.0,
+            ..Default::default()
+        };
+        let mut current = policy.initial;
+        let mut seq = Vec::new();
+        for _ in 0..9 {
+            seq.push(current.as_millis() as u64);
+            current = next_backoff(current, &policy);
+        }
+        assert_eq!(seq, vec![1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000]);
+    }
 }

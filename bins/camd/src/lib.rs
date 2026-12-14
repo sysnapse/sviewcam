@@ -40,7 +40,7 @@ pub struct Options {
     pub socket: Option<PathBuf>,
     /// RTSP URI（相機）。
     pub uri: String,
-    /// SViewWifi 權杖；只從環境變數來，不落盤、不進日誌。
+    /// SViewWifi 權杖（來自 `--token-env` 或 `--token-file`；不進日誌、不進 status）。
     pub token: String,
     /// 保留窗分鐘數（`None` 用預設）。
     pub retention_minutes: Option<u64>,

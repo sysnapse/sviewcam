@@ -218,7 +218,7 @@ async fn real_main() -> std::process::ExitCode {
         Event::Reconnected { after_ms, gap_ms } => {
             println!("重連完成 t+{after_ms}ms（空窗 {gap_ms}ms）")
         }
-        Event::ConnectFailed { attempt, error } => println!("連線失敗 #{attempt}：{error}"),
+        Event::ConnectFailed { attempt, error, .. } => println!("連線失敗 #{attempt}：{error}"),
         Event::Finished { reason } => println!("結束：{reason}"),
         _ => {}
     };

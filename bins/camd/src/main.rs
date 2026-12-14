@@ -27,9 +27,13 @@ struct Args {
     #[arg(long, default_value = "rtsp://192.168.1.1:554/test.264")]
     uri: String,
 
-    /// 讀取 SViewWifi 權杖的環境變數名稱（權杖不落盤、不進日誌）
-    #[arg(long, default_value = "SVIEW_TOKEN")]
-    token_env: String,
+    /// 讀取 SViewWifi 權杖的環境變數名稱（權杖不進日誌；與 --token-file 不可同時指定）
+    #[arg(long)]
+    token_env: Option<String>,
+
+    /// 從 0600 權杖檔讀取 SViewWifi 權杖（與 --token-env 不可同時指定）
+    #[arg(long)]
+    token_file: Option<PathBuf>,
 
     /// 保留窗分鐘數（預設 5，上限 15）
     #[arg(long)]
@@ -50,7 +54,13 @@ struct Args {
 
 fn main() -> ExitCode {
     let args = Args::parse();
-    let token = std::env::var(&args.token_env).unwrap_or_default();
+    let token = match resolve_token(&args) {
+        Ok(token) => token,
+        Err(message) => {
+            eprintln!("錯誤：{message}");
+            return ExitCode::from(2);
+        }
+    };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -80,5 +90,17 @@ fn main() -> ExitCode {
             eprintln!("錯誤：{message}");
             ExitCode::from(code)
         }
+    }
+}
+
+/// 權杖來源：`--token-file`、`--token-env`（預設 SVIEW_TOKEN）擇一；兩者都顯式給 → 錯。
+fn resolve_token(args: &Args) -> Result<String, String> {
+    match (&args.token_file, &args.token_env) {
+        (Some(_), Some(_)) => {
+            Err("--token-file 與 --token-env 不可同時指定（請擇一）".to_string())
+        }
+        (Some(path), None) => camipc::token::read_token_file(path),
+        (None, Some(name)) => Ok(std::env::var(name).unwrap_or_default()),
+        (None, None) => Ok(std::env::var("SVIEW_TOKEN").unwrap_or_default()),
     }
 }
