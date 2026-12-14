@@ -326,12 +326,77 @@ harness 在驗收環境跑不起來；`fixtures/gen_sview_m0.py`（重生 fixtur
 `130` 使用者在匯出中按 Ctrl-C（camctl 送 `cancel`、印「已取消（SIGINT）」）。
 `--json` 成功時把協議 result 原樣寫 stdout，人看的進度與警告一律走 stderr。
 
+## 權杖檔與開機自啟（M3 切片 3）
+
+### 權杖來源與 `camctl token set`
+
+`camd`／`probe` 的權杖可來自環境變數或 0600 檔案（不做 keyring／憑證儲存，不新增外部 crate）：
+
+- 環境變數：`camd --token-env <VAR>`（預設 `SVIEW_TOKEN`）、`probe --token-env`（預設 `SVIEW_TOKEN`）。
+- 檔案：`camd --token-file <PATH>`。`--token-file` 與 `--token-env` 若**同時顯式指定** → rc=2，
+  錯誤訊息不含權杖內容。檔案不存在、不是一般檔、Unix 上 owner 不是當前 uid，或 group／other
+  有任一權限 bit（必須恰好 `0600`）→ rc=2。
+- 預設路徑（`camctl token set` 沒給 `--token-file` 時；`camd` 一定要顯式給旗標）：
+  Unix `$XDG_CONFIG_HOME/sviewcam/token`，否則 `~/.config/sviewcam/token`；
+  Windows `%APPDATA%\sviewcam\token`。
+  路徑解析只用 `std::env`；缺 `HOME`（或 `XDG_CONFIG_HOME` 與 `HOME` 都沒有）、
+  `APPDATA`／`LOCALAPPDATA` → rc=2 並說明缺哪個變數。
+- `camctl token set [--token-file <PATH>]`：**只從 stdin 讀**一行權杖（去掉結尾換行），
+  拒絕空內容、多行、>4096 bytes（rc=2，不寫檔）。寫入時新建目錄 `0700`、檔案 `0600`，
+  以同目錄 tmp 檔＋rename 原子替換；成功只印路徑與權限，**不印權杖**。
+- 權杖不出現在 argv、log、`status` JSON、報告或 repo；`fixtures/` 只用合成樣本。
+- Windows 上 ACL 不強制（只靠使用者目錄預設權限）；**此存法不防同機其他使用者**讀取。
+
+### `camctl autostart`（三平台使用者層自啟）
+
+`camctl autostart [--platform linux|macos|windows] [--install] [--camd <PATH>]
+[--data-dir <DIR>] [--uri <RTSP_URI>] [--token-file <PATH>] [--socket <PATH>]`
+
+- 不帶 `--install` 是 **dry-run**：印出平台、會寫入的路徑、會建立的目錄、會執行的命令與
+  範本全文；**不建立任何目錄或檔案**（測試比對執行前後整棵目錄樹）。
+- `--install` 寫入目前平台的使用者層設定檔並執行對應命令；非目前平台 → rc=2 且不寫檔。
+- 範本放 `packaging/{linux,macos,windows}/`（編譯時 `include_str!` 進 `camctl`）：
+
+| 平台 | 寫入 | 安裝命令 |
+| --- | --- | --- |
+| Linux | `$XDG_CONFIG_HOME/systemd/user/sviewcam-camd.service`（否則 `~/.config/...`） | `systemctl --user daemon-reload`、`systemctl --user enable --now sviewcam-camd.service` |
+| macOS | `~/Library/LaunchAgents/com.sviewcam.camd.plist` | `launchctl bootstrap gui/<uid> <plist>`；log 在 `~/Library/Logs/sviewcam/camd.log` |
+| Windows | `%APPDATA%\sviewcam\camd-task.xml` | `schtasks /Create /TN SViewCamCamd /XML <xml> /F`、`schtasks /Run /TN SViewCamCamd` |
+
+- 預設資料目錄（沒給 `--data-dir`）：Unix `$XDG_DATA_HOME/sviewcam`，否則
+  `~/.local/share/sviewcam`；Windows `%LOCALAPPDATA%\sviewcam`。`--camd` 省略時先找
+  `camctl` 同目錄的 `camd`，再找 `PATH`（一律轉絕對路徑寫進設定）。
+- 退出碼：`0` 成功；`2` 參數／環境／平台不符（不寫檔）；`1` 寫檔或安裝命令失敗
+  （**保留已寫入的檔案**，印出失敗的命令與 stderr 摘要）。
+
+### 無桌面／無相機退避
+
+`camd` 在沒有 `DISPLAY`／`WAYLAND_DISPLAY`／`DBUS_SESSION_BUS_ADDRESS`、相機或網路不可達時
+不退出，`status.camera.state` 顯示 `Disconnected` 或 `WaitingForNic`，並在 stderr 印：
+
+```
+camd: 相機連線失敗 #1：io: Connection refused (os error 111)；退避 1000 ms 後重試
+```
+
+退避值 `D` 就是 session 實際 sleep 的那個值（`rtsp-core` 的 `Event::ConnectFailed.retry_in_ms`，
+由 `next_backoff` 計算，camd 不另寫常數）；`camd` 的 policy 是 `initial=1s, factor=2, max=30s`，
+序列 `1000, 2000, 4000, 8000, 16000, 30000, 30000…` ms，整合測試同時驗 log 五行與實際重試
+間隔（±30%），單元測試釘住上限 30000 ms。
+
+### 未驗項（刻意留在後續切片）
+
+- **AC① Linux `systemctl --user` 實際 active 狀態未驗**：devbox／CI 沒有 systemd user session，
+  本切片只交付「檔案內容、路徑、命令正確」與 dry-run／假命令 `--install` 測試。
+- **AC③ 重開機後 60 秒內開始錄影**（真正重開機驗證）已移到 k33，本切片不驗。
+- Windows／macOS 的 `--install` 命令在 Linux 上只驗「非目前平台 rc=2、不寫檔」，
+  實機 `schtasks`／`launchctl` 未在此環境執行。
+
 ## 權杖紀律
 
 SViewWifi 權杖由使用者從自己的配對資料／抓包取得：
 
-- 只從環境變數讀（`probe --token-env`，預設 `SVIEW_TOKEN`）；
-- 不寫入 repo、不寫入報告、不寫入日誌；
+- 只從環境變數（`probe --token-env`、`camd --token-env`，預設 `SVIEW_TOKEN`）或 `camd --token-file` 讀；
+- 不寫入 repo、不寫入報告、不寫入日誌、不進 `--json`；
 - `fixtures/` 只用合成樣本，真機錄製含權杖者不得 commit。
 
 ## 協議要點（來自技術文檔）
