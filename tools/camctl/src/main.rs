@@ -7,6 +7,7 @@
 //! 錄影時間是 host 單調時鐘，重開程式後不能拿 `SystemTime` 對應；用最後一段
 //! 才不會在錄影停止後把 `--from -3m` 指到錯誤的位置。`--help` 有寫明。
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,8 @@ use camcore::{RingConfig, SegmentIndex};
 use camipc::{path::resolve_socket, Client};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
+
+mod autostart;
 
 static CANCEL_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
@@ -48,6 +51,30 @@ enum Command {
     Status(StatusArgs),
     /// 列出 camd 索引內的段
     ListSegments(ListSegmentsArgs),
+    /// 保管 SViewWifi 權杖（0600 權杖檔；不從參數讀、不印出內容）
+    Token(TokenArgs),
+    /// 產生／安裝三平台使用者層自啟（預設 dry-run，只印路徑、命令與範本）
+    Autostart(autostart::AutostartArgs),
+}
+
+#[derive(Args, Debug)]
+struct TokenArgs {
+    #[command(subcommand)]
+    command: TokenCommand,
+}
+
+#[derive(Subcommand, Debug)]
+enum TokenCommand {
+    /// 從 stdin 讀權杖並寫入權杖檔（0600；預設路徑依 XDG_CONFIG_HOME／HOME 解析）
+    Set(TokenSetArgs),
+}
+
+#[derive(Args, Debug)]
+struct TokenSetArgs {
+    /// 權杖檔路徑（預設 $XDG_CONFIG_HOME/sviewcam/token 或 ~/.config/sviewcam/token；
+    /// Windows 是 %APPDATA%\sviewcam\token）
+    #[arg(long)]
+    token_file: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -183,7 +210,41 @@ fn main() -> ExitCode {
         }
         Command::Status(args) => run_status(args),
         Command::ListSegments(args) => run_list_segments(args),
+        Command::Token(args) => run_token(args),
+        Command::Autostart(args) => autostart::run(args),
     }
+}
+
+fn run_token(args: TokenArgs) -> ExitCode {
+    match args.command {
+        TokenCommand::Set(args) => run_token_set(args),
+    }
+}
+
+fn run_token_set(args: TokenSetArgs) -> ExitCode {
+    let path = match &args.token_file {
+        Some(path) => absolute_output(path),
+        None => camipc::paths::current_token_path(),
+    };
+    let path = match path {
+        Ok(path) => path,
+        Err(message) => return fail(&message),
+    };
+    let mut raw = String::new();
+    if let Err(e) = std::io::stdin().read_to_string(&mut raw) {
+        return fail(&format!("讀取 stdin 失敗：{e}"));
+    }
+    if let Err(e) = camipc::token::write_token_file(&path, &raw) {
+        return fail(&e);
+    }
+    #[cfg(unix)]
+    println!("已寫入權杖：{}（權限 600）", path.display());
+    #[cfg(not(unix))]
+    println!(
+        "已寫入權杖：{}（Windows 上不強制 ACL，不防同機其他使用者）",
+        path.display()
+    );
+    ExitCode::SUCCESS
 }
 
 /// 連上 camd 並送一個請求；連線／協議錯誤一律 exit 2（規格見 README）。

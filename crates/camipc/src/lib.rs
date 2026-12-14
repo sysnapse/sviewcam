@@ -8,9 +8,11 @@
 
 pub mod client;
 pub mod path;
+pub mod paths;
 pub mod report;
 pub mod proto;
 pub mod server;
+pub mod token;
 
 pub use client::Client;
 pub use path::resolve_socket;

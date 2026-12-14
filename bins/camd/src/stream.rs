@@ -93,9 +93,10 @@ fn apply_event(shared: &Shared, event: Event) {
             camera.state = CameraState::Disconnected;
             camera.last_error = Some(format!("斷流：{reason}"));
         }),
-        Event::ConnectFailed { attempt, error } => {
+        Event::ConnectFailed { attempt, error, retry_in_ms } => {
             let waiting_for_nic =
                 error.contains("unreachable") || error.contains("Network is unreachable");
+            eprintln!("camd: 相機連線失敗 #{attempt}：{error}；退避 {retry_in_ms} ms 後重試");
             set_camera(shared, |camera| {
                 camera.state = if waiting_for_nic {
                     CameraState::WaitingForNic
