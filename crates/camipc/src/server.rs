@@ -42,6 +42,14 @@ pub async fn serve(listener: UnixListener, handler: Arc<dyn RpcHandler>) {
     }
 }
 
+/// 最多讀 `MAX_LINE_BYTES + 2` bytes 的一行（含換行）：超長行不會整行進記憶體；
+/// 讀滿上限仍無換行就回傳目前已讀片段，讓呼叫端立刻回 `LINE_TOO_LONG` 並關線。
+fn read_line_bounded<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    let limit = (MAX_LINE_BYTES + 2) as u64;
+    let mut limited = std::io::Read::take(reader, limit);
+    limited.read_until(b'\n', buf)
+}
+
 /// 讀一條連線直到 EOF；每個請求在獨立 thread 執行，長任務不會擋住讀取。
 fn handle_connection(stream: std::os::unix::net::UnixStream, handler: Arc<dyn RpcHandler>) {
     let id = NEXT_CONN.fetch_add(1, Ordering::SeqCst);
@@ -56,7 +64,7 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, handler: Arc<dyn Rp
 
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
+        match read_line_bounded(&mut reader, &mut buf) {
             Ok(0) => {
                 break;
             }
@@ -65,6 +73,7 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, handler: Arc<dyn Rp
         }
 
         // 行長檢查在 UTF-8 之前：超長行連解析都不做，直接結構化錯誤＋關閉本連線。
+        // bounded reader 讀滿上限（MAX_LINE_BYTES + 2）仍無換行就回這裡，不等 client 送換行。
         if buf.len() > MAX_LINE_BYTES + 1 {
             let resp = Response::err(
                 serde_json::Value::Null,
@@ -160,6 +169,67 @@ mod tests {
             .read_line(&mut text)
             .unwrap();
         assert!(text.contains("LINE_TOO_LONG"), "實得：{text}");
+
+        let second = call(&mut client_side2, r#"{"id":2,"proto_version":1,"method":"ping"}"#);
+        assert!(second.contains("\"id\":2"), "超長行不應影響其他連線：{second}");
+    }
+
+    /// k30 item 2：bounded reader 對「一直沒有換行」的輸入最多只消耗
+    /// `MAX_LINE_BYTES + 2` bytes，不得把整條超長行讀進記憶體。
+    #[test]
+    fn bounded_read_consumes_at_most_limit_without_newline() {
+        let data = vec![b'x'; 10 * 1024 * 1024];
+        let mut cursor = std::io::Cursor::new(data);
+        let mut buf = Vec::new();
+        let n = read_line_bounded(&mut cursor, &mut buf).unwrap();
+        assert_eq!(n, MAX_LINE_BYTES + 2, "讀到上限就停");
+        assert_eq!(buf.len(), MAX_LINE_BYTES + 2);
+        assert_eq!(
+            cursor.position() as usize,
+            MAX_LINE_BYTES + 2,
+            "最多只消耗 MAX_LINE_BYTES + 2 bytes，不得整行緩衝"
+        );
+    }
+
+    /// k30 item 2：10 MB 無換行的請求要在 1 秒內收到 `LINE_TOO_LONG`（不等換行），
+    /// 而且只關那一條連線，另一條連線照常 ping。
+    #[test]
+    fn long_line_without_newline_is_rejected_promptly_and_other_connection_pings() {
+        use std::time::{Duration, Instant};
+
+        let (server_side, client_side) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (server_side2, mut client_side2) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || handle_connection(server_side2, Arc::new(Pong)));
+        std::thread::spawn(move || handle_connection(server_side, Arc::new(Pong)));
+
+        let first = call(&mut client_side2, r#"{"id":1,"proto_version":1,"method":"ping"}"#);
+        assert!(first.contains("result"), "正常連線應先成功：{first}");
+
+        client_side
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut writer_side = client_side.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![b'x'; 1024 * 1024];
+            for _ in 0..10 {
+                if writer_side.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+            // 刻意不送換行：伺服器讀滿上限就要回 LINE_TOO_LONG 並關線。
+        });
+
+        let started = Instant::now();
+        let mut reader = BufReader::new(client_side);
+        let mut text = String::new();
+        reader.read_line(&mut text).unwrap();
+        let elapsed = started.elapsed();
+        assert!(text.contains("LINE_TOO_LONG"), "實得：{text}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "沒有換行的超長行也要在上限內立刻回應（不等換行），實得 {elapsed:?}"
+        );
+        let _ = writer.join();
 
         let second = call(&mut client_side2, r#"{"id":2,"proto_version":1,"method":"ping"}"#);
         assert!(second.contains("\"id\":2"), "超長行不應影響其他連線：{second}");
