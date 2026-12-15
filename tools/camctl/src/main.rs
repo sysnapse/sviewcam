@@ -307,23 +307,38 @@ fn run_status(args: StatusArgs) -> ExitCode {
         camd["uptime_ms"].as_u64().unwrap_or(0) as f64 / 1000.0
     );
     eprintln!("socket：{}", path.display());
+    let next_retry = camera["next_retry_ms"]
+        .as_u64()
+        .map(|ms| format!(" next_retry_ms={ms}"))
+        .unwrap_or_default();
     eprintln!(
-        "相機：{}（reconnects={}）{}",
+        "相機：{}（reconnects={}）{}{}",
         camera["state"].as_str().unwrap_or("?"),
         camera["reconnects"],
         camera["last_error"]
             .as_str()
             .map(|e| format!(" last_error={e}"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        next_retry
     );
+    let recording_error = recording["last_error"]
+        .as_str()
+        .map(|e| {
+            format!(
+                " last_error_seq={} last_error={e}",
+                recording["last_error_seq"]
+            )
+        })
+        .unwrap_or_default();
     eprintln!(
-        "錄影：segments={} total_bytes={} latest_end_ms={} current_segment={}",
+        "錄影：segments={} total_bytes={} latest_end_ms={} current_segment={}{}",
         recording["segments"],
         recording["total_bytes"],
         recording["latest_end_ms"],
         recording["current_segment"]["segment_id"]
             .as_str()
-            .unwrap_or("-")
+            .unwrap_or("-"),
+        recording_error
     );
     ExitCode::SUCCESS
 }
