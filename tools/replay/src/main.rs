@@ -212,7 +212,7 @@ async fn real_main() -> std::process::ExitCode {
     };
 
     let mut log = |ev: Event| match ev {
-        Event::Rst { at_ms, reason, class } => {
+        Event::Rst { at_ms, reason, class, .. } => {
             println!("斷流 t+{at_ms}ms（{}）：{reason}", class.as_str())
         }
         Event::Reconnected { after_ms, gap_ms } => {

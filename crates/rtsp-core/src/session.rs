@@ -211,7 +211,7 @@ pub enum Event {
     Connecting { attempt: u32 },
     Connected { rtp_port: u16 },
     Playing { session: String, sprop_sets: usize },
-    Rst { at_ms: u64, reason: String, class: RstClass },
+    Rst { at_ms: u64, reason: String, class: RstClass, retry_in_ms: u64 },
     Reconnected { after_ms: u64, gap_ms: u64 },
     ConnectFailed { attempt: u32, error: String, retry_in_ms: u64 },
     Finished { reason: String },
@@ -574,7 +574,12 @@ pub async fn run(
             }
         }
 
-        on_event(Event::Rst { at_ms: now.saturating_sub(t0), reason: reason.clone(), class });
+        on_event(Event::Rst {
+            at_ms: now.saturating_sub(t0),
+            reason: reason.clone(),
+            class,
+            retry_in_ms: delay.as_millis() as u64,
+        });
         // 已開著的空窗不覆寫（PM 2026-11-15 R8 裁定）：連續斷流期間相機一直沒送流，對外空窗是
         // 連續的一段，不得因中間那次「PLAY 成功但零 RTP」的會話而把前段時間丟掉，否則相機反覆
         // PLAY-不送流時，gaps 只報最後一次退避，看起來比實際健康。空窗由第一次 RST 開，
@@ -648,5 +653,65 @@ mod backoff_tests {
             current = next_backoff(current, &policy);
         }
         assert_eq!(seq, vec![1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000, 30000]);
+    }
+
+    /// k30 item 3：`Event::Rst.retry_in_ms` 必須與 session 實際 sleep 的退避
+    /// （`report.backoff_ms`）是同一個值，camd 的 `next_retry_ms` 才有單一來源。
+    #[tokio::test]
+    async fn rst_retry_in_ms_equals_actual_slept_backoff() {
+        use crate::mock::{ConnPlan, EndMode, MockFactory};
+        use crate::rtp;
+        use crate::session::{run, Event, RstClass};
+        use crate::sink::VecSink;
+        use crate::VirtualClock;
+
+        fn single(seq: u16, ts: u32, nal: &[u8]) -> Vec<u8> {
+            rtp::build(seq, ts, 0x1122_3344, false, 96, nal)
+        }
+        let conn1 = vec![
+            single(1, 1000, &[0x65, 0x01, 0x02]),
+            single(2, 2000, &[0x41, 0x03]),
+        ];
+        let conn2 = vec![single(100, 4000, &[0x65, 0x04])];
+        let factory = MockFactory::new(vec![
+            ConnPlan::new("sess-1", conn1).end(EndMode::Rst),
+            ConnPlan::new("sess-2", conn2).end(EndMode::End),
+        ]);
+        let mut cfg = SessionConfig::new(
+            "rtsp://192.168.1.1:554/test.264",
+            "01234567890123456789012345678901",
+        );
+        cfg.duration = Some(Duration::from_secs(60));
+        cfg.heartbeat = None;
+        cfg.recv_timeout = Duration::from_secs(3600);
+        cfg.reconnect.midstream_initial = Duration::from_secs(1);
+        let clock = VirtualClock::new();
+        let mut sink = VecSink::new();
+        let mut events = Vec::new();
+        let report = run(&factory, &cfg, &clock, &mut sink, &mut |e| {
+            events.push(e);
+        })
+        .await;
+
+        let rsts: Vec<(u64, RstClass)> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Rst {
+                    retry_in_ms, class, ..
+                } => Some((*retry_in_ms, *class)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rsts.len(), 1, "應恰有一次 RST：{events:?}");
+        assert_eq!(rsts[0].1, RstClass::MidStream);
+        assert_eq!(rsts[0].0, 1000, "Rst.retry_in_ms 應等於 midstream_initial 1s");
+        assert_eq!(
+            report.backoff_ms,
+            vec![1000],
+            "實際 sleep 的退避必須與 Rst.retry_in_ms 相同"
+        );
+        assert_eq!(rsts[0].0, report.backoff_ms[0]);
+        assert_eq!(report.disconnects, 1);
+        assert_eq!(report.connects, 2);
     }
 }
