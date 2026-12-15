@@ -57,7 +57,12 @@ pub struct RingWriter {
     pending_gap: Option<(u64, String)>,
     /// 已進入延後強切期（每段只記一則 `forced_cut_deferred`）。
     deferred_since: Option<u64>,
+    /// 最近一次寫入失敗（`peek_error` 讀取後保留；`take_error` 會清掉它但不動 `error_seq`）。
     error: Option<Error>,
+    /// 累計寫入失敗次數（單調遞增，成功不歸零）。
+    error_seq: u64,
+    /// `finish()` 收工後為 true：之後 stream 執行緒再送 NAL／gap 一律忽略，不得再開段。
+    finished: bool,
 }
 
 impl RingWriter {
@@ -77,6 +82,8 @@ impl RingWriter {
             pending_gap: None,
             deferred_since: None,
             error: None,
+            error_seq: 0,
+            finished: false,
         };
         // 索引重建後若已超過窗，先修剪一次
         me.trim()?;
@@ -93,10 +100,21 @@ impl RingWriter {
         &self.cfg
     }
 
-    /// 取出第一個寫入錯誤（`NalSink` 不能回錯，所以錯誤暫存在這裡；
-    /// 寫入失敗的降級策略屬 M3）。
+    /// 取出最近一次寫入錯誤並清除（讀取即清，僅供 replay／舊測試使用；
+    /// 控制端 `status` 改用 [`Self::peek_error`]，不要搶走別人要看的錯誤）。
     pub fn take_error(&mut self) -> Option<Error> {
         self.error.take()
+    }
+
+    /// 查看最近一次寫入錯誤（不清除）。磁碟恢復後 writer 會自己重試；
+    /// 錯誤歷史留著，直到下一次失敗覆蓋或 `take_error` 清掉。
+    pub fn peek_error(&self) -> Option<&Error> {
+        self.error.as_ref()
+    }
+
+    /// 累計寫入失敗次數（單調遞增，成功不歸零）。
+    pub fn error_seq(&self) -> u64 {
+        self.error_seq
     }
 
     /// 是否有寫入錯誤。
@@ -104,10 +122,15 @@ impl RingWriter {
         self.error.is_some()
     }
 
-    /// 收工：關閉當前段。
+    /// 收工：關閉當前段，之後任何寫入都被忽略（重複呼叫 idempotent）。
     pub fn finish(&mut self) -> Result<()> {
+        if self.finished {
+            return Ok(());
+        }
         let t_end = self.last_ms.unwrap_or(0);
-        self.close_segment(t_end)
+        self.close_segment(t_end)?;
+        self.finished = true;
+        Ok(())
     }
 
     fn handle_nal(&mut self, nal: &[u8], at_ms: u64) -> Result<()> {
@@ -207,6 +230,22 @@ impl RingWriter {
         Ok(())
     }
 
+    /// 記錄尚未落到段上的空窗；連續多次 gap 要累加，不能讓後者覆蓋前者。
+    fn record_pending_gap(&mut self, gap_ms: u64, reason: &str) {
+        match &mut self.pending_gap {
+            Some((total, prev_reason)) => {
+                *total = total.saturating_add(gap_ms);
+                if prev_reason != reason {
+                    if !prev_reason.is_empty() {
+                        prev_reason.push('；');
+                    }
+                    prev_reason.push_str(reason);
+                }
+            }
+            None => self.pending_gap = Some((gap_ms, reason.to_string())),
+        }
+    }
+
     fn handle_gap(&mut self, at_ms: u64, gap_ms: u64, reason: &str) -> Result<()> {
         if gap_ms == 0 {
             return Ok(());
@@ -216,7 +255,7 @@ impl RingWriter {
             // `gap_ms`（例：camd 重啟後第一段，重啟前後的空窗不能寫成 0＝假連續）。
             self.index
                 .insert_event(at_ms, "gap", &format!("{gap_ms} ms 空窗（尚未開段）：{reason}"))?;
-            self.pending_gap = Some((gap_ms, reason.to_string()));
+            self.record_pending_gap(gap_ms, reason);
             return Ok(());
         }
         let end = at_ms.saturating_sub(gap_ms);
@@ -226,7 +265,7 @@ impl RingWriter {
             &format!("{gap_ms} ms 空窗收口，於 {end} 關段：{reason}"),
         )?;
         self.close_segment(end)?;
-        self.pending_gap = Some((gap_ms, reason.to_string()));
+        self.record_pending_gap(gap_ms, reason);
         Ok(())
     }
 
@@ -346,20 +385,22 @@ impl NalSink for RingWriter {
     }
 
     fn nal_at(&mut self, nal: &[u8], at_ms: u64) {
-        if self.error.is_some() {
+        if self.finished {
             return;
         }
         if let Err(e) = self.handle_nal(nal, at_ms) {
             self.error = Some(e);
+            self.error_seq = self.error_seq.saturating_add(1);
         }
     }
 
     fn gap(&mut self, at_ms: u64, gap_ms: u64, reason: &str) {
-        if self.error.is_some() {
+        if self.finished {
             return;
         }
         if let Err(e) = self.handle_gap(at_ms, gap_ms, reason) {
             self.error = Some(e);
+            self.error_seq = self.error_seq.saturating_add(1);
         }
     }
 }
@@ -650,6 +691,106 @@ mod tests {
         assert_eq!(rows[1].gap_ms, Some(2560), "空窗長度要落在索引上");
         let info = crate::mkv::scan(dir.join(&rows[1].name)).unwrap();
         assert_eq!(info.first_block_keyframe, Some(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// k30 item 1：開段前連續兩次 gap 必須累加，不能讓後者覆蓋前者
+    /// （否則下一段的 `gap_ms` 會低估整段空窗）。
+    #[test]
+    fn consecutive_gaps_before_segment_accumulate() {
+        let dir = tmp_dir("gap-accumulate");
+        let (mut w, _report) = RingWriter::open(RingConfig::new(&dir)).unwrap();
+        w.nal_at(&SPS, 0);
+        w.nal_at(&PPS, 0);
+        // 第一次空窗 2560 ms（尚未開段），接著第二次空窗 1400 ms
+        w.gap(3600, 2560, "gap1");
+        w.gap(5000, 1400, "gap2");
+        assert!(w.take_error().is_none());
+        w.nal_at(&IDR, 5200);
+        w.nal_at(&P, 5240);
+        w.finish().unwrap();
+        assert!(w.take_error().is_none());
+        let rows = w.index().rows().unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].t_start, 5200);
+        assert_eq!(rows[0].gap_ms, Some(3960), "兩次 gap 應累加 2560+1400");
+        let events = w.index().events().unwrap();
+        assert!(
+            events.iter().any(|e| e.kind == "gap"
+                && e.detail.contains("3960")
+                && e.detail.contains("gap1")
+                && e.detail.contains("gap2")),
+            "開段事件要含累加後的總空窗與兩次原因：{events:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// k30 item 4：`peek_error` 不消費錯誤，多個輪詢者看到同一筆；每次失敗
+    /// `error_seq` 單調遞增；`take_error` 只清 error、不動 seq。
+    #[test]
+    fn error_seq_increments_on_every_failed_write_and_take_error_keeps_seq() {
+        let dir = tmp_dir("error-seq");
+        let (mut w, _report) = RingWriter::open(RingConfig::new(&dir)).unwrap();
+        w.nal_at(&SPS, 0);
+        w.nal_at(&PPS, 0);
+        // 把資料目錄移除：下一個 IDR 開段（建 .part）必定失敗。
+        fs::remove_dir_all(&dir).unwrap();
+
+        w.nal_at(&IDR, 1000);
+        assert!(w.peek_error().is_some(), "第一次失敗要留下錯誤");
+        assert_eq!(w.error_seq(), 1);
+        let text = w.peek_error().unwrap().to_string();
+        assert_eq!(w.peek_error().unwrap().to_string(), text, "peek 不得清掉錯誤");
+        assert_eq!(w.peek_error().unwrap().to_string(), text, "第二個輪詢者要看到同一筆");
+
+        w.nal_at(&IDR, 1500);
+        w.nal_at(&IDR, 2000);
+        assert_eq!(w.error_seq(), 3, "每次失敗 seq 都要遞增");
+        assert!(w.peek_error().unwrap().to_string() == text, "錯誤內容仍是最新一筆");
+
+        assert!(w.take_error().is_some(), "take_error 取出錯誤");
+        assert!(w.peek_error().is_none(), "take_error 清掉 error");
+        assert_eq!(w.error_seq(), 3, "take_error 不得清 seq");
+
+        w.nal_at(&IDR, 2500);
+        assert_eq!(w.error_seq(), 4, "之後再失敗要從 3 遞增");
+        assert!(w.peek_error().is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// k30 item 6：`finish()` 之後 stream 執行緒再送 NAL／gap 都要被忽略，
+    /// 不得再開段或改動已落盤的段；重複 `finish()` 是 no-op。
+    #[test]
+    fn writes_after_finish_are_ignored() {
+        let dir = tmp_dir("after-finish");
+        let (mut w, _report) = RingWriter::open(RingConfig::new(&dir)).unwrap();
+        w.nal_at(&SPS, 0);
+        w.nal_at(&PPS, 0);
+        w.nal_at(&IDR, 1000);
+        w.nal_at(&P, 1040);
+        w.finish().unwrap();
+        let rows_before = w.index().rows().unwrap();
+        assert_eq!(rows_before.len(), 1, "{rows_before:?}");
+        let mkv_files = |dir: &PathBuf| -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".mkv") || n.ends_with(".part"))
+                .collect();
+            names.sort();
+            names
+        };
+        let files_before = mkv_files(&dir);
+
+        w.nal_at(&IDR, 5000);
+        w.nal_at(&P, 5040);
+        w.gap(6000, 1000, "late");
+        w.finish().unwrap();
+        assert_eq!(w.index().rows().unwrap(), rows_before, "finish 後段索引不得改變");
+        assert_eq!(mkv_files(&dir), files_before, "finish 後不得再開新段或留 .part");
+        assert!(w.peek_error().is_none(), "被忽略的寫入不算錯誤");
+        assert_eq!(w.error_seq(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }
