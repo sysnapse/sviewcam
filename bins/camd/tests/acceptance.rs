@@ -272,19 +272,44 @@ fn ffmpeg_decode_errors(path: &Path) -> Vec<String> {
 /// 解出來的幀數；用來確認沒有靜默丟幀（錯誤行 0 也要幀數對）。
 /// `ffprobe` 的位置：`CAMD_ACC_FFPROBE` 優先；`CAMD_ACC_FFMPEG` 指向某個 ffmpeg 時
 /// 取同一目錄的 `ffprobe`（靜態套件兩個一起解出來）；都沒設定就用 PATH 上的 `ffprobe`。
-fn ffprobe_bin() -> String {
-    if let Ok(explicit) = std::env::var("CAMD_ACC_FFPROBE") {
-        return explicit;
+fn ffprobe_bin_with(ffprobe_override: Option<&str>, ffmpeg: &str) -> String {
+    if let Some(explicit) = ffprobe_override {
+        return explicit.to_string();
     }
-    let exe = ffmpeg_bin();
-    if exe == "ffmpeg" {
+    if ffmpeg == "ffmpeg" {
         "ffprobe".to_string()
     } else {
-        Path::new(&exe)
+        Path::new(ffmpeg)
             .with_file_name("ffprobe")
             .to_string_lossy()
             .into_owned()
     }
+}
+
+fn ffprobe_bin() -> String {
+    let explicit = std::env::var("CAMD_ACC_FFPROBE").ok();
+    ffprobe_bin_with(explicit.as_deref(), &ffmpeg_bin())
+}
+
+/// k30 item 5（k15 已在 `eec03ff` 修好，這裡只補優先序釘子）：
+/// 明確的 `CAMD_ACC_FFPROBE` 優先，其次同目錄兄弟檔，最後才是 PATH 上的 `ffprobe`。
+#[test]
+fn ffprobe_bin_with_prefers_explicit_then_sibling_then_path() {
+    assert_eq!(
+        ffprobe_bin_with(Some("/x/ffprobe"), "/a/ffmpeg"),
+        "/x/ffprobe",
+        "明確指定優先於任何推導"
+    );
+    assert_eq!(
+        ffprobe_bin_with(None, "/a/ffmpeg"),
+        "/a/ffprobe",
+        "CAMD_ACC_FFMPEG 指向某路徑時取同目錄 ffprobe"
+    );
+    assert_eq!(
+        ffprobe_bin_with(None, "ffmpeg"),
+        "ffprobe",
+        "沒設定時用 PATH 上的 ffprobe"
+    );
 }
 
 fn ffmpeg_count_frames(path: &Path) -> u64 {
