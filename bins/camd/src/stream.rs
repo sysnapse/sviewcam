@@ -4,7 +4,7 @@
 //! （1 s→2 s→4 s→…→30 s，上限由 `ReconnectPolicy::max` 決定）。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rtsp_core::link::TcpLinkFactory;
 use rtsp_core::sink::NalSink;
@@ -73,6 +73,7 @@ pub(crate) async fn run(uri: String, token: String, shared: Arc<Shared>) {
         set_camera(&shared, |camera| {
             camera.state = CameraState::Disconnected;
             camera.last_error = Some("串流停止，準備重試".to_string());
+            camera.next_retry_at = None;
         });
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
@@ -83,15 +84,18 @@ fn apply_event(shared: &Shared, event: Event) {
         Event::Connected { .. } | Event::Playing { .. } => set_camera(shared, |camera| {
             camera.state = CameraState::Connected;
             camera.last_error = None;
+            camera.next_retry_at = None;
         }),
         Event::Reconnected { .. } => set_camera(shared, |camera| {
             camera.state = CameraState::Connected;
             camera.reconnects = camera.reconnects.saturating_add(1);
             camera.last_error = None;
+            camera.next_retry_at = None;
         }),
-        Event::Rst { reason, .. } => set_camera(shared, |camera| {
+        Event::Rst { reason, retry_in_ms, .. } => set_camera(shared, |camera| {
             camera.state = CameraState::Disconnected;
             camera.last_error = Some(format!("斷流：{reason}"));
+            camera.next_retry_at = Some(Instant::now() + Duration::from_millis(retry_in_ms));
         }),
         Event::ConnectFailed { attempt, error, retry_in_ms } => {
             let waiting_for_nic =
@@ -104,12 +108,16 @@ fn apply_event(shared: &Shared, event: Event) {
                     CameraState::Disconnected
                 };
                 camera.last_error = Some(format!("連線失敗 #{attempt}：{error}"));
+                camera.next_retry_at = Some(Instant::now() + Duration::from_millis(retry_in_ms));
             });
         }
-        Event::Connecting { .. } => {}
+        Event::Connecting { .. } => set_camera(shared, |camera| {
+            camera.next_retry_at = None;
+        }),
         Event::Finished { reason } => set_camera(shared, |camera| {
             camera.state = CameraState::Disconnected;
             camera.last_error = Some(format!("結束：{reason}"));
+            camera.next_retry_at = None;
         }),
     }
 }

@@ -85,16 +85,36 @@ fn try_create(path: &Path, pid: u32) -> std::io::Result<()> {
     writeln!(file, "{pid}")
 }
 
-/// pid 是否還活著。Linux 用 `/proc`；其他平台沒有 `/proc` 時保守地當成活著
-/// （寧可拒絕啟動，也不要兩個 camd 搶同一個目錄）。
+/// 鎖檔上的 pid 是否為「活著的 camd」。Linux 用 `/proc` 判斷：
+/// - 行程目錄不存在 → stale；
+/// - `/proc/<pid>/stat` 的 state 是 `Z`（殭屍）或 `X`（已死）→ stale；
+/// - `/proc/<pid>/comm` 不是 `camd`（pid 被其他行程重用）→ stale；
+/// 其他平台沒有 `/proc` 時保守地當成活著（寧可拒絕啟動，也不要兩個 camd 搶目錄）。
+///
+/// 注意 `/proc/<pid>/comm` 最多保留 15 個字元（`TASK_COMM_LEN - 1`，較長的名稱會被截斷）；
+/// `camd` 只有 4 個字元不受影響。若讀不到 comm（行程剛消失的競態）則再確認目錄存在。
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
     let proc_root = Path::new("/proc");
-    if proc_root.is_dir() {
-        proc_root.join(pid.to_string()).is_dir()
-    } else {
-        true
+    if !proc_root.is_dir() {
+        return true;
+    }
+    let dir = proc_root.join(pid.to_string());
+    if !dir.is_dir() {
+        return false;
+    }
+    if let Ok(stat) = fs::read_to_string(dir.join("stat")) {
+        // comm 欄位可能含括號／空白，state 是最後一個 ')' 之後的第一個字元。
+        if let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start()) {
+            if matches!(rest.chars().next(), Some('Z') | Some('X') | Some('x')) {
+                return false;
+            }
+        }
+    }
+    match fs::read_to_string(dir.join("comm")) {
+        Ok(comm) => comm.trim() == "camd",
+        Err(_) => dir.is_dir(),
     }
 }
