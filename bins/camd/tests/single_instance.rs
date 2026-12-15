@@ -138,3 +138,99 @@ fn stale_lock_from_killed_daemon_is_taken_over() {
     let _ = second.wait();
     cleanup(&dir);
 }
+
+fn lock_pid(lock: &Path) -> u32 {
+    std::fs::read_to_string(lock)
+        .unwrap_or_else(|e| panic!("讀鎖檔失敗：{e}"))
+        .trim()
+        .parse::<u32>()
+        .expect("鎖檔應是 pid")
+}
+
+/// k30 item 7：鎖檔上的 pid 還活著但**不是 camd**（例如 pid 被其他程式重用），
+/// 視為 stale 接手，不得永久拒絕啟動。
+#[test]
+fn live_non_camd_pid_in_lock_is_taken_over() {
+    let dir = unique_dir("noncamd");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("camd.sock");
+    let lock = dir.join("camd.lock");
+    let mut sleeper = Command::new("sleep").arg("300").spawn().unwrap();
+    std::fs::write(&lock, format!("{}\n", sleeper.id())).unwrap();
+
+    let mut daemon = spawn_camd(&dir, &socket);
+    let started = wait_for_socket(&socket, Duration::from_secs(10));
+    if !started {
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+        cleanup(&dir);
+        panic!("非 camd 的活 pid 不應阻擋啟動");
+    }
+    assert_eq!(
+        lock_pid(&lock),
+        daemon.id(),
+        "鎖檔應改成新 camd 的 pid"
+    );
+    let mut client = Client::connect(&socket).expect("接手後的 camd 應可連線");
+    let status = client.call("status", serde_json::json!({})).unwrap();
+    assert!(status.result.is_some(), "接手後 status 應成功");
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    cleanup(&dir);
+}
+
+/// k30 item 7：鎖檔上的 pid 是殭屍（Z）→ 視為 stale 接手。
+#[cfg(target_os = "linux")]
+#[test]
+fn zombie_pid_in_lock_is_taken_over() {
+    let dir = unique_dir("zombie");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("camd.sock");
+    let lock = dir.join("camd.lock");
+    // 不 wait 的子行程結束後會停在 Z 狀態（殭屍）。
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    let proc_stat = format!("/proc/{pid}/stat");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut is_zombie = false;
+    while Instant::now() < deadline {
+        if let Ok(stat) = std::fs::read_to_string(&proc_stat) {
+            if stat
+                .rsplit_once(')')
+                .map(|(_, rest)| rest.trim_start().starts_with('Z'))
+                .unwrap_or(false)
+            {
+                is_zombie = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(is_zombie, "子行程 {pid} 應已成為殭屍");
+    std::fs::write(&lock, format!("{pid}\n")).unwrap();
+
+    let mut daemon = spawn_camd(&dir, &socket);
+    let started = wait_for_socket(&socket, Duration::from_secs(10));
+    if !started {
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        let _ = child.wait();
+        cleanup(&dir);
+        panic!("殭屍 pid 的鎖應被接手");
+    }
+    assert_eq!(lock_pid(&lock), daemon.id(), "鎖檔應改成新 camd 的 pid");
+    let mut client = Client::connect(&socket).expect("接手後的 camd 應可連線");
+    let status = client.call("status", serde_json::json!({})).unwrap();
+    assert!(status.result.is_some(), "接手後 status 應成功");
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = child.wait();
+    cleanup(&dir);
+}
+

@@ -230,7 +230,7 @@ harness 在驗收環境跑不起來；`fixtures/gen_sview_m0.py`（重生 fixtur
 
 | method | params | 說明 |
 |---|---|---|
-| `status` | — | `camd{version,pid,uptime_ms,socket,data_dir}`、`camera{state,last_frame_uptime_ms,reconnects,next_retry_ms,last_error}`、`recording{current_segment,segments,total_bytes,latest_end_ms,last_error}`、`fps` |
+| `status` | — | `camd{version,pid,uptime_ms,socket,data_dir}`、`camera{state,last_frame_uptime_ms,reconnects,next_retry_ms,last_error}`、`recording{current_segment,segments,total_bytes,latest_end_ms,last_error,last_error_seq}`、`fps` |
 | `list_segments` | `from`／`to`（可選，串流毫秒）、`limit`（1–1000，預設 100） | 最近 `limit` 筆，回 `segment_id/name/t_start_ms/t_end_ms/bytes/first_block_keyframe/gap_ms`（`segment_id` 不含副檔名，`name` 是磁碟檔名） |
 | `ping` | — | `{pong,uptime_ms,proto_version}` |
 
@@ -240,6 +240,17 @@ harness 在驗收環境跑不起來；`fixtures/gen_sview_m0.py`（重生 fixtur
 
 **`fps` 目前固定是 `null`**：`FpsEstimator` 需要 RTP 90 kHz timestamp，切片 1 的
 `NalSink::nal_at` 只有串流毫秒；把 RTP timestamp 帶進 sink 是切片 2 的事，這裡不硬湊。
+
+**`status.camera.next_retry_ms`**：下一次重試前剩餘的 host 單調毫秒（`null`＝目前沒有排定的
+重試，例如已連上或剛開始連線）。它是用 `rtsp-core` 實際 sleep 的值倒數出來的——`ConnectFailed`
+與 `Rst` 事件都帶同一個 `retry_in_ms`（`next_backoff` 算出的退避），camd 只把它換成截止時間，
+不另寫一份常數；RST 退避（中途斷流 1 s 起、定時回收 0 ms、即時拒絕走階梯）也一樣準。
+
+**`status.recording.last_error`／`last_error_seq`**：`last_error` 是最近一次寫入失敗的字串
+（磁碟滿、目錄消失等），**非破壞性讀取**（`peek_error`）：任何數量的輪詢者看到的是同一筆，
+不會有人把錯誤「取走」讓別人看不到。`last_error_seq` 是累計失敗次數（單調遞增、成功不歸零、
+`take_error` 只清 error 不清 seq）；要判斷是否又發生新的失敗，看 seq 有沒有增加。寫入失敗後
+writer 會繼續嘗試，磁碟恢復後自動續寫，camd 不因此退出。
 
 **錯誤碼**：`BAD_REQUEST`（JSON 壞或欄位缺）、`UNKNOWN_METHOD`、`BAD_PARAMS`（
 `from > to`、`limit` 超界）、`PROTO_VERSION`（帶 `data{expected,got}`）、
@@ -255,6 +266,10 @@ harness 在驗收環境跑不起來；`fixtures/gen_sview_m0.py`（重生 fixtur
   `Disconnected` 或 `WaitingForNic`（DNS／網路不可達）。
 - 跨行程時間軸：`camd.timeline` 記住上次寫到的串流時間，重啟後從那裡接續，空窗
   **等到第一個 IDR 才開段**並如實記進 `gap_ms`；不會出現「時間倒退造成的重疊段」。
+- 開段前的連續多次 gap（例如還沒等到 IDR 又斷一次）**累加**進下一段的 `gap_ms`，原因以
+  「；」串接，不會讓後一次空窗覆蓋前一次。
+- 收工（SIGTERM／SIGINT）：先 `finish()` 關閉當前段並記 `finished`，之後拉流執行緒再送來的
+  NAL／gap 一律忽略，不再開新段、不留 `.part`；索引列與磁碟 `.mkv` 一致。
 - socket 目錄權限：只有 **camd 這次自己新建** 的目錄會設成 `0700`；父目錄若本來就存在
   （例如 `--socket /tmp/camd.sock` 的 `/tmp`），camd 一個位元都不改。socket 本身一律 `0600`。
 
@@ -390,6 +405,12 @@ camd: 相機連線失敗 #1：io: Connection refused (os error 111)；退避 100
 - **AC③ 重開機後 60 秒內開始錄影**（真正重開機驗證）已移到 k33，本切片不驗。
 - Windows／macOS 的 `--install` 命令在 Linux 上只驗「非目前平台 rc=2、不寫檔」，
   實機 `schtasks`／`launchctl` 未在此環境執行。
+- **單實例鎖的判活（`/proc`）只在 Linux 驗證**：Linux 讀 `/proc/<pid>/stat`（殭屍 `Z`／
+  已死 `X` → stale）與 `/proc/<pid>/comm`（必須是 `camd`，pid 被其他程式重用 → stale）。
+  Windows／macOS 沒有 `/proc`，程式保守地把「有 pid 就算活著」（寧可拒絕啟動也不讓兩個
+  camd 搶同一個目錄）；這條保守行為未在實機驗證。
+- `CAMD_ACC_FFPROBE` 優先序只是測試端環境變數解析（`ffprobe_bin_with` 單元測試釘住），
+  不改產品程式；`CAMD_ACC_FFMPEG` 指向靜態套件時仍取同目錄 `ffprobe` 作為 fallback。
 
 ## 權杖紀律
 

@@ -127,6 +127,9 @@ pub struct CameraInfo {
     pub last_frame_uptime_ms: Option<u64>,
     pub reconnects: u32,
     pub last_error: Option<String>,
+    /// 下一次重試的 host 單調時刻（由 session 事件帶來的同一來源退避值算出）；
+    /// `status.next_retry_ms` 回剩餘毫秒，無排程重試時為 None。
+    pub next_retry_at: Option<Instant>,
 }
 
 impl Shared {
@@ -147,6 +150,7 @@ impl Shared {
                 last_frame_uptime_ms: None,
                 reconnects: 0,
                 last_error: None,
+                next_retry_at: None,
             }),
             ring: Mutex::new(ring),
             timeline: Mutex::new(timeline),
@@ -199,7 +203,7 @@ impl Daemon {
             .camera
             .lock()
             .map_err(|_| internal("相機狀態鎖損壞"))?;
-        let mut ring = self
+        let ring = self
             .shared
             .ring
             .lock()
@@ -214,7 +218,11 @@ impl Daemon {
         let latest_end = index
             .latest_end()
             .map_err(|e| internal(&format!("讀索引最新段失敗：{e}")))?;
-        let last_error = ring.take_error().map(|e| e.to_string());
+        let last_error = ring.peek_error().map(|e| e.to_string());
+        let last_error_seq = ring.error_seq();
+        let next_retry_ms = camera
+            .next_retry_at
+            .map(|at| at.saturating_duration_since(Instant::now()).as_millis() as u64);
 
         Ok(json!({
             "camd": {
@@ -229,7 +237,7 @@ impl Daemon {
                 "state": camera.state.as_str(),
                 "last_frame_uptime_ms": camera.last_frame_uptime_ms,
                 "reconnects": camera.reconnects,
-                "next_retry_ms": Value::Null,
+                "next_retry_ms": next_retry_ms,
                 "last_error": camera.last_error,
             },
             "recording": {
@@ -238,6 +246,7 @@ impl Daemon {
                 "total_bytes": total_bytes,
                 "latest_end_ms": latest_end,
                 "last_error": last_error,
+                "last_error_seq": last_error_seq,
             },
             // 切片 1 明確回 null：k18 的 fps 吃 RTP 90 kHz timestamp，sink 目前只有
             // 串流毫秒，硬算會得到另一套定義的數字。等切片 2 把 RTP timestamp 帶進
