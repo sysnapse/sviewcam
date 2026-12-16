@@ -248,7 +248,8 @@ impl CamuiApp {
                     self.status = Some(status);
                     self.timeline = timeline;
                     if !self.timeline.is_empty() {
-                        self.set_selection(self.timeline.last_ms);
+                        // GUI 初始選點用最大可回看點（last_ms 是 exclusive 右端）。
+                        self.set_selection(self.timeline.max_selectable_ms());
                     }
                     self.status_error = None;
                 }
@@ -398,8 +399,9 @@ impl eframe::App for CamuiApp {
             });
             if let Some(ms) = self.selected_ms {
                 ui.label(format!(
-                    "選點：{ms} ms（範圍 {}–{} ms）",
-                    self.timeline.first_ms, self.timeline.last_ms
+                    "選點：{ms} ms（可回看 {}–{} ms）",
+                    self.timeline.first_ms,
+                    self.timeline.max_selectable_ms()
                 ));
             } else if self.timeline.is_empty() {
                 ui.label("尚無可回看的段（等 camd 錄到第一段）");

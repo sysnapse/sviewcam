@@ -3,6 +3,10 @@
 use serde_json::Value;
 
 /// 一段已緩衝錄影（時間座標一律是串流毫秒，與索引同一時間軸）。
+///
+/// 段是半開區間 `[t_start_ms, t_end_ms)`：camd snapshot 要求
+/// `at_ms < available_to`（ exclusive 右端），所以可選的整數時間點只到
+/// `t_end_ms - 1`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineSegment {
     pub segment_id: String,
@@ -14,7 +18,7 @@ pub struct TimelineSegment {
     pub gap_ms: Option<u64>,
 }
 
-/// 已載入的時間軸。
+/// 已載入的時間軸（`last_ms` 是所有段 `t_end_ms` 的最大值，exclusive 右端）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Timeline {
     pub segments: Vec<TimelineSegment>,
@@ -70,26 +74,35 @@ impl Timeline {
         self.segments.is_empty()
     }
 
-    /// 把所有段合併成可拖曳區間：0.0 = 最早段起點、1.0 = 最新段終點。
+    /// 最大可回看的時間點：`last_ms` 是 exclusive 右端，所以是 `last_ms - 1`。
+    pub fn max_selectable_ms(&self) -> u64 {
+        self.last_ms.saturating_sub(1).max(self.first_ms)
+    }
+
+    /// 把所有段合併成可拖曳區間：0.0 = 最早段起點、1.0 = 最新可回看點（`last_ms - 1`）。
     pub fn ms_at_fraction(&self, fraction: f32) -> u64 {
         if self.is_empty() || self.last_ms <= self.first_ms {
             return self.first_ms;
         }
+        let max_ms = self.max_selectable_ms();
         let f = fraction.clamp(0.0, 1.0) as f64;
-        let span = (self.last_ms - self.first_ms) as f64;
+        let span = (max_ms - self.first_ms) as f64;
         let ms = self.first_ms as f64 + span * f;
         ms.round() as u64
     }
 
     pub fn fraction_of_ms(&self, ms: u64) -> f32 {
-        if self.last_ms <= self.first_ms {
+        let max_ms = self.max_selectable_ms();
+        if max_ms <= self.first_ms {
             return 0.0;
         }
-        let span = (self.last_ms - self.first_ms) as f64;
+        let span = (max_ms - self.first_ms) as f64;
         (((ms.saturating_sub(self.first_ms)) as f64) / span).clamp(0.0, 1.0) as f32
     }
 
-    /// 把候選時間夾到可用範圍；避開段間空窗（落在空窗就往最近的段邊界靠）。
+    /// 把候選時間夾到可用範圍；段是半開區間 `[t_start, t_end)`，回傳保證
+    /// `<= last_ms - 1`（不會落在 exclusive 右端）。落在段間空窗就往最近的
+    /// 段內可回看點靠（段終點用 `t_end - 1`，不會回傳 `t_end`）。
     pub fn snap_to_available(&self, at_ms: u64) -> Option<u64> {
         if self.segments.is_empty() {
             return None;
@@ -97,21 +110,38 @@ impl Timeline {
         if at_ms < self.first_ms {
             return Some(self.first_ms);
         }
-        if at_ms > self.last_ms {
-            return Some(self.last_ms);
+        let max_selectable = self.max_selectable_ms();
+        let clamped = at_ms.min(max_selectable);
+        if clamped < self.first_ms {
+            return Some(self.first_ms);
         }
-        if let Some(seg) = self
+        if self
             .segments
             .iter()
-            .find(|s| s.t_start_ms <= at_ms && at_ms <= s.t_end_ms)
+            .any(|s| s.t_start_ms <= clamped && clamped < s.t_end_ms)
         {
-            return Some(at_ms.clamp(seg.t_start_ms, seg.t_end_ms));
+            return Some(clamped);
         }
-        // 空窗：挑最近的段邊界
-        self.segments
-            .iter()
-            .flat_map(|s| [s.t_start_ms, s.t_end_ms])
-            .min_by_key(|edge| edge.abs_diff(at_ms))
+        // 空窗：挑最近段內可回看點（不含 exclusive t_end）
+        let mut best: Option<u64> = None;
+        for seg in &self.segments {
+            if seg.t_end_ms <= seg.t_start_ms {
+                continue;
+            }
+            for edge in [seg.t_start_ms, seg.t_end_ms - 1] {
+                if edge < self.first_ms || edge > max_selectable {
+                    continue;
+                }
+                let closer = match best {
+                    None => true,
+                    Some(current) => edge.abs_diff(clamped) < current.abs_diff(clamped),
+                };
+                if closer {
+                    best = Some(edge);
+                }
+            }
+        }
+        best.or(Some(self.first_ms))
     }
 
     /// 選點預設匯出範圍：選點前後各 5 秒，夾在可用範圍。
@@ -147,8 +177,8 @@ mod tests {
         assert_eq!(t.last_ms, 4000);
         assert_eq!(t.ms_at_fraction(0.5), 2000);
         assert_eq!(t.ms_at_fraction(-1.0), 0);
-        assert_eq!(t.ms_at_fraction(2.0), 4000);
-        assert!((t.fraction_of_ms(1000) - 0.25).abs() < 1e-6);
+        assert_eq!(t.ms_at_fraction(2.0), 3999);
+        assert!((t.fraction_of_ms(1000) - 1000.0 / 3999.0).abs() < 1e-6);
     }
 
     #[test]
@@ -161,10 +191,21 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert_eq!(t.snap_to_available(2100), Some(2000));
+        assert_eq!(t.snap_to_available(2000), Some(1999));
+        assert_eq!(t.snap_to_available(2100), Some(1999));
         assert_eq!(t.snap_to_available(2900), Some(3000));
-        assert_eq!(t.snap_to_available(9999), Some(5000));
+        // 右端 5000 是 exclusive 端點，最大可回看點是 4999。
+        assert_eq!(t.snap_to_available(5000), Some(4999));
+        assert_eq!(t.snap_to_available(5001), Some(4999));
+        assert_eq!(t.snap_to_available(9999), Some(4999));
+        assert_eq!(t.ms_at_fraction(1.0), 4999);
+        // 任何吸附結果都不得落在段的 exclusive t_end。
+        for at in 0..=6000 {
+            let snapped = t.snap_to_available(at).unwrap();
+            assert!(snapped < 2000 || (3000..5000).contains(&snapped), "at={at} -> {snapped}");
+        }
     }
+
 
     #[test]
     fn default_export_range_is_clamped() {

@@ -452,9 +452,13 @@ headless 只跑一次 controller 路徑，stdout 固定輸出以下 JSON（單�
 | `export_progress` | 收到的 progress 事件陣列（可能為空） |
 | `error` | `{code, message, data?}` 或 `null`（`code` 沿用 camipc 錯誤碼，如 `BAD_PARAMS`／`CANCELLED`／`BUSY`） |
 
-`--at-ms` 省略時取 `timeline.last_ms`；不在可用段內會 snap 到最近的可回看點。`--export`
-預設範圍是選點 ±5 秒（夾在可用範圍），`--from-ms`／`--to-ms` 可覆蓋。`--headless` 的
-`snapshot` 結果欄位與 GUI 一樣來自同一個 controller（含 IPC、ffmpeg、讀檔與 JPEG 解碼）。
+`timeline.last_ms` 是最後一段的 `t_end_ms`，也是 **exclusive 右端**（camd snapshot 要求
+`at_ms < available_to`，即 `at_ms < last_ms`）；可回看的最大整數時間點是 `last_ms - 1`。
+`--at-ms` 省略時取 `last_ms - 1`；`--at-ms` 等於或大於 `last_ms` 時夾到 `last_ms - 1`；
+不在可用段內（例如落在段間 gap）會 snap 到最近的可回看點，且不會吸附到任何段的 exclusive
+`t_end`。`--export` 預設範圍是選點 ±5 秒（夾在可用範圍），`--from-ms`／`--to-ms` 可覆蓋。
+`--headless` 的 `snapshot` 結果欄位與 GUI 一樣來自同一個 controller（含 IPC、ffmpeg、讀檔與
+JPEG 解碼）。
 
 ### 未驗邊界
 

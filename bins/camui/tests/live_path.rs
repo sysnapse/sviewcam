@@ -105,3 +105,35 @@ fn live_snapshot_export_and_structured_error_over_real_ipc() {
     daemon.stop();
     drop(replay);
 }
+
+
+#[test]
+fn gui_loaded_initial_selection_snapshot_succeeds() {
+    let dir = unique_dir("initial");
+    let h264 = generate_h264(&dir, 6);
+    let replay = ReplayServer::start(&h264, &dir);
+    let data = dir.join("data");
+    let socket = dir.join("camd.sock");
+    let daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg_bin());
+
+    wait_segments(&socket, 2, Duration::from_secs(15));
+    let out_dir = dir.join("out");
+    let mut controller = CamuiController::new(&socket, &out_dir);
+    let timeline = controller.timeline().expect("timeline");
+    assert!(!timeline.is_empty());
+
+    // 模擬 GUI Loaded：初始選點落在 exclusive 右端 last_ms，snap 後是 last_ms - 1。
+    let initial = timeline
+        .snap_to_available(timeline.last_ms)
+        .expect("初始選點");
+    assert_eq!(initial, timeline.last_ms - 1);
+    let preview = controller
+        .preview_to(&controller.default_snapshot_path(initial), initial, true)
+        .expect("GUI 初始選點 snapshot 應成功");
+    assert_eq!((preview.width, preview.height), (320, 240));
+    assert!(preview.actual_ms <= initial);
+    assert!(preview.path.is_file());
+
+    daemon.stop();
+    drop(replay);
+}

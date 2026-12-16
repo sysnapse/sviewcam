@@ -24,7 +24,7 @@ struct Args {
     #[arg(long)]
     headless: bool,
 
-    /// headless：要截圖／匯出的時間點（串流毫秒；省略＝最新可回看時間）
+    /// headless：要截圖／匯出的時間點（串流毫秒；省略或 ≥ last_ms 時取 last_ms - 1）
     #[arg(long)]
     at_ms: Option<u64>,
 
@@ -95,7 +95,10 @@ fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
         if timeline.is_empty() {
             return Err(CamuiError::Usage("目前沒有任何可回看的段".into()));
         }
-        let requested = args.at_ms.unwrap_or(timeline.last_ms);
+        // last_ms 是 exclusive 右端（camd 要求 at_ms < available_to）；省略或
+        // 超出時夾到最大可回看點 last_ms - 1，再讓 timeline 避開 gap。
+        let max_selectable = timeline.max_selectable_ms();
+        let requested = args.at_ms.unwrap_or(max_selectable).min(max_selectable);
         let at_ms = timeline
             .snap_to_available(requested)
             .ok_or_else(|| CamuiError::Usage("沒有可用的時間點".into()))?;
