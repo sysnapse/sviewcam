@@ -35,6 +35,24 @@ impl CamuiError {
         }
     }
 
+    /// 固定結構化錯誤 JSON：`{code, message, data}`（非 RPC 錯誤 code 為 null）。
+    pub fn structured_json(&self) -> Value {
+        match self {
+            Self::Rpc {
+                code,
+                message,
+                data,
+            } => json!({
+                "code": code,
+                "message": message,
+                "data": data,
+            }),
+            Self::Io(e) => json!({"code": Value::Null, "message": e, "data": Value::Null}),
+            Self::Decode(e) => json!({"code": Value::Null, "message": e, "data": Value::Null}),
+            Self::Usage(e) => json!({"code": Value::Null, "message": e, "data": Value::Null}),
+        }
+    }
+
     pub fn user_message(&self) -> String {
         match self {
             Self::Rpc {
@@ -75,6 +93,17 @@ pub trait Backend: Send {
         at_ms: u64,
         force: bool,
     ) -> Result<Value, CamuiError>;
+    /// 匯出；`on_event` 收 progress 事件（與 `subscribe` 同格式）。
+    fn export_stream(
+        &mut self,
+        output: &Path,
+        from_ms: u64,
+        to_ms: u64,
+        force: bool,
+        on_event: &mut dyn FnMut(Value),
+    ) -> Result<Value, CamuiError>;
+    /// 取消當前長任務（camd 的 `cancel`，params 空＝當前任務）。
+    fn cancel(&mut self) -> Result<Value, CamuiError>;
 }
 
 /// 走既有 `camipc::Client` 的正式後端；每次操作開一條連線（UI 背景執行緒各自持有）。
@@ -145,5 +174,37 @@ impl Backend for IpcBackend {
             "snapshot",
             json!({"output": output, "at_ms": at_ms, "force": force}),
         )
+    }
+
+    fn export_stream(
+        &mut self,
+        output: &Path,
+        from_ms: u64,
+        to_ms: u64,
+        force: bool,
+        on_event: &mut dyn FnMut(Value),
+    ) -> Result<Value, CamuiError> {
+        let output = output
+            .to_str()
+            .ok_or_else(|| CamuiError::Usage("輸出路徑不是有效 UTF-8".into()))?;
+        let mut client = self.connect()?;
+        let resp = client
+            .call_streaming(
+                "export",
+                json!({
+                    "output": output,
+                    "from_ms": from_ms,
+                    "to_ms": to_ms,
+                    "force": force,
+                    "progress": true,
+                }),
+                |event| on_event(event),
+            )
+            .map_err(|e| CamuiError::Io(format!("{}：{e}", self.socket.display())))?;
+        into_result(resp).map_err(|e| CamuiError::rpc(&e))
+    }
+
+    fn cancel(&mut self) -> Result<Value, CamuiError> {
+        self.call("cancel", json!({}))
     }
 }

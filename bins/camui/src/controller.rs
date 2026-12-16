@@ -112,6 +112,53 @@ impl CamuiController {
         abs_output_dir(&self.output_dir).join(format!("snapshot-{at_ms}.jpg"))
     }
 
+    /// 預設匯出路徑：`<output_dir>/export-<from>-<to>.mp4`（絕對路徑）。
+    pub fn default_export_path(&self, from_ms: u64, to_ms: u64) -> PathBuf {
+        abs_output_dir(&self.output_dir).join(format!("export-{from_ms}-{to_ms}.mp4"))
+    }
+
+    fn absolute_output(&self, output: &Path) -> Result<PathBuf, CamuiError> {
+        let output = if output.is_absolute() {
+            output.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| CamuiError::Io(format!("無法取得 cwd：{e}")))?
+                .join(output)
+        };
+        if output.is_dir() {
+            return Err(CamuiError::Usage(format!(
+                "輸出路徑不能是目錄：{}",
+                output.display()
+            )));
+        }
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                CamuiError::Io(format!("建立輸出目錄 {} 失敗：{e}", parent.display()))
+            })?;
+        }
+        Ok(output)
+    }
+
+    /// 匯出（可收 progress 事件）；成功回傳 camd 的 ExportReport JSON。
+    pub fn export_to(
+        &mut self,
+        output: &Path,
+        from_ms: u64,
+        to_ms: u64,
+        force: bool,
+        on_event: &mut dyn FnMut(Value),
+    ) -> Result<Value, CamuiError> {
+        self.generation = self.generation.wrapping_add(1);
+        let output = self.absolute_output(output)?;
+        self.backend
+            .export_stream(&output, from_ms, to_ms, force, on_event)
+    }
+
+    /// 取消 camd 當前長任務（cancel 空 params＝當前任務）。
+    pub fn cancel(&mut self) -> Result<Value, CamuiError> {
+        self.backend.cancel()
+    }
+
     /// 選點→snapshot→解碼；generation 遞增（較舊請求的結果由呼叫端丟棄）。
     pub fn preview_at(&mut self, at_ms: u64) -> Result<PreviewResult, CamuiError> {
         let output = self.default_snapshot_path(at_ms);

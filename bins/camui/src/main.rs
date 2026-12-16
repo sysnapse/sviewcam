@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use serde_json::json;
+use serde_json::{json, Value};
 
+use camui::backend::CamuiError;
 use camui::controller::CamuiController;
 use camui::ui;
 
@@ -23,9 +24,29 @@ struct Args {
     #[arg(long)]
     headless: bool,
 
-    /// headless：要截圖的時間點（串流毫秒；省略＝最新可回看時間）
+    /// headless：要截圖／匯出的時間點（串流毫秒；省略＝最新可回看時間）
     #[arg(long)]
     at_ms: Option<u64>,
+
+    /// headless：改跑匯出模式
+    #[arg(long)]
+    export: bool,
+
+    /// headless 匯出起點（串流毫秒；省略＝選點±5s 的起點）
+    #[arg(long)]
+    from_ms: Option<u64>,
+
+    /// headless 匯出終點（串流毫秒；省略＝選點±5s 的終點）
+    #[arg(long)]
+    to_ms: Option<u64>,
+
+    /// headless：明確指定輸出檔（預設依 snapshot／export 命名規則）
+    #[arg(long)]
+    output: Option<PathBuf>,
+
+    /// 覆蓋既有輸出檔
+    #[arg(long)]
+    force: bool,
 }
 
 fn main() -> std::process::ExitCode {
@@ -38,7 +59,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     if args.headless {
-        return run_headless(socket, args.output_dir, args.at_ms);
+        return run_headless(socket, args);
     }
     match ui::run(ui::UiArgs {
         socket,
@@ -52,61 +73,88 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn run_headless(
-    socket: PathBuf,
-    output_dir: PathBuf,
-    at_ms: Option<u64>,
-) -> std::process::ExitCode {
-    let mut c = CamuiController::new(socket, output_dir);
-    let status = match c.status() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("錯誤：{}", e.user_message());
-            return std::process::ExitCode::from(2);
-        }
-    };
-    let timeline = match c.timeline() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("錯誤：{}", e.user_message());
-            return std::process::ExitCode::from(2);
-        }
-    };
-    if timeline.is_empty() {
-        eprintln!("錯誤：目前沒有任何可回看的段");
-        return std::process::ExitCode::from(2);
-    }
-    let requested = at_ms.unwrap_or(timeline.last_ms);
-    let Some(at_ms) = timeline.snap_to_available(requested) else {
-        eprintln!("錯誤：沒有可用的時間點");
-        return std::process::ExitCode::from(2);
-    };
-    let preview = match c.preview_at(at_ms) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("錯誤：{}", e.user_message());
-            return std::process::ExitCode::from(2);
-        }
-    };
-    let out = json!({
-        "socket": c.socket().to_string_lossy(),
-        "status": status,
-        "timeline": {
+/// headless 輸出固定 JSON 欄位（README 有表）：
+/// ok / socket / status / timeline / snapshot / export / export_progress / error
+fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
+    let mut c = CamuiController::new(socket, args.output_dir);
+    let mut status: Value = Value::Null;
+    let mut timeline_json: Value = Value::Null;
+    let mut snapshot: Value = Value::Null;
+    let mut export: Value = Value::Null;
+    let mut progress: Vec<Value> = Vec::new();
+    let mut error: Option<Value> = None;
+
+    let result: Result<(), CamuiError> = (|| {
+        status = c.status()?;
+        let timeline = c.timeline()?;
+        timeline_json = json!({
             "first_ms": timeline.first_ms,
             "last_ms": timeline.last_ms,
             "segments": timeline.segments.len(),
-        },
-        "preview": {
-            "at_ms": preview.at_ms,
-            "actual_ms": preview.actual_ms,
-            "width": preview.width,
-            "height": preview.height,
-            "path": preview.path.to_string_lossy(),
-            "segment": preview.segment,
-            "segment_idr_at_ms": preview.segment_idr_at_ms,
-            "elapsed_ms": preview.elapsed_ms,
+        });
+        if timeline.is_empty() {
+            return Err(CamuiError::Usage("目前沒有任何可回看的段".into()));
         }
+        let requested = args.at_ms.unwrap_or(timeline.last_ms);
+        let at_ms = timeline
+            .snap_to_available(requested)
+            .ok_or_else(|| CamuiError::Usage("沒有可用的時間點".into()))?;
+        if args.export {
+            let (default_from, default_to) = timeline.default_export_range(at_ms);
+            let from_ms = args.from_ms.unwrap_or(default_from);
+            let to_ms = args.to_ms.unwrap_or(default_to);
+            if from_ms >= to_ms {
+                return Err(CamuiError::Usage(format!(
+                    "匯出範圍無效：from_ms({from_ms}) 必須小於 to_ms({to_ms})"
+                )));
+            }
+            let output = match &args.output {
+                Some(path) => c.resolve_output_path(&path.to_string_lossy())?,
+                None => c.default_export_path(from_ms, to_ms),
+            };
+            let report = c.export_to(&output, from_ms, to_ms, args.force, &mut |event| {
+                progress.push(event);
+            })?;
+            export = report;
+        } else {
+            let output = match &args.output {
+                Some(path) => c.resolve_output_path(&path.to_string_lossy())?,
+                None => c.default_snapshot_path(at_ms),
+            };
+            let preview = c.preview_to(&output, at_ms, args.force)?;
+            snapshot = json!({
+                "at_ms": preview.at_ms,
+                "actual_ms": preview.actual_ms,
+                "width": preview.width,
+                "height": preview.height,
+                "path": preview.path.to_string_lossy(),
+                "segment": preview.segment,
+                "segment_idr_at_ms": preview.segment_idr_at_ms,
+                "elapsed_ms": preview.elapsed_ms,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = &result {
+        error = Some(e.structured_json());
+    }
+    let out = json!({
+        "ok": result.is_ok(),
+        "socket": c.socket().to_string_lossy(),
+        "status": status,
+        "timeline": timeline_json,
+        "snapshot": snapshot,
+        "export": export,
+        "export_progress": progress,
+        "error": error,
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
-    std::process::ExitCode::SUCCESS
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("錯誤：{}", e.user_message());
+            std::process::ExitCode::from(2)
+        }
+    }
 }
