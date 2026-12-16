@@ -1,0 +1,27 @@
+[package]
+name = "camui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SViewCam 桌面介面（M4）：時間軸回看、截圖與匯出"
+
+[lib]
+name = "camui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "camui"
+path = "src/main.rs"
+
+[dependencies]
+camipc = { path = "../../crates/camipc" }
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg"] }
+serde_json = "1"
+
+[dev-dependencies]
+base64 = "0.22"
+libc = "0.2"
+camcore = { path = "../../crates/camcore" }
+rtsp-core = { path = "../../crates/rtsp-core" }
