@@ -349,13 +349,16 @@ fn load_annexb(path: &std::path::Path) -> Result<Vec<Vec<Vec<u8>>>, String> {
             let start = i + 3;
             // 找下一個 start code（4 byte 形式也吃）
             let mut j = start;
+            // 下一個 start code 之前都是這個 NAL；找不到下一個 start code 時
+            // 必須收到檔尾（先前用 j 當 end 會把最後一個 NAL 的尾巴切掉）。
+            let mut end = data.len();
             while j + 3 <= data.len() {
                 if data[j] == 0 && data[j + 1] == 0 && data[j + 2] == 1 {
+                    end = j;
                     break;
                 }
                 j += 1;
             }
-            let end = j.min(data.len());
             if end > start {
                 nals.push(data[start..end].to_vec());
             }
@@ -436,4 +439,33 @@ fn push_header(packet: &mut Vec<u8>, seq: u16, ticks: u32, marker: bool, ssrc: u
     packet.extend_from_slice(&seq.to_be_bytes());
     packet.extend_from_slice(&ticks.to_be_bytes());
     packet.extend_from_slice(&ssrc.to_be_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_annexb_keeps_final_nal_tail_bytes() {
+        // 第一個 NAL 後面接 4-byte 起始碼（保留起始碼前的一個 0），
+        // 最後一個 NAL 緊接到檔尾：最後 2 bytes 不能被切掉。
+        let mut data = vec![0, 0, 0, 1, 0x67, 0xaa, 0xbb];
+        data.extend_from_slice(&[0, 0, 0, 1, 0x65, 0xcc, 0xdd, 0xee]);
+        let path = std::env::temp_dir().join(format!(
+            "camd-replay-load-annexb-{}-{}.h264",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let frames = load_annexb(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 2);
+        // 4-byte 起始碼：前一個 NAL 會含下一個起始碼的第一個 0（既有行為）。
+        assert_eq!(frames[0][0], vec![0x67, 0xaa, 0xbb, 0x00]);
+        assert_eq!(frames[0][1], vec![0x65, 0xcc, 0xdd, 0xee]);
+    }
 }
