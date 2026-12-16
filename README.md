@@ -412,6 +412,59 @@ camd: 相機連線失敗 #1：io: Connection refused (os error 111)；退避 100
 - `CAMD_ACC_FFPROBE` 優先序只是測試端環境變數解析（`ffprobe_bin_with` 單元測試釘住），
   不改產品程式；`CAMD_ACC_FFMPEG` 指向靜態套件時仍取同目錄 `ffprobe` 作為 fallback。
 
+## camui 桌面前端（M4 切片 1）
+
+`camui` 是 egui 桌面視窗：連到既有 `camd`（走 `camipc` 的 Unix socket 行協議，不改任何 camd 方法），
+顯示狀態與 `list_segments` 時間軸、拖曳選點後用 `snapshot` 取 JPEG 並顯示、按鈕截圖／
+從選點範圍（預設 ±5 秒）匯出（吃 `export` 的進度事件、可取消）。沒有相機時只要 camd 有已落盤段仍可回看。
+
+```
+camui [--socket <PATH>] [--output-dir <DIR>]
+camui --headless [--socket <PATH>] [--output-dir <DIR>]
+      [--at-ms <MS>] [--export [--from-ms <MS> --to-ms <MS>] [--output <PATH>] [--force]]
+```
+
+- `--socket` 省略時與 `camctl` 同一解析順序（`$SVCAM_SOCKET` → `$XDG_RUNTIME_DIR/sviewcam/camd.sock`
+  → `$HOME/.local/state/sviewcam/camd.sock`）。
+- `--output-dir` 預設 `camui-out`（相對目前工作目錄）；預設輸出檔名
+  `snapshot-<at_ms>.jpg`、`export-<from>-<to>.mp4`，都在此目錄下。
+- **相對路徑規則**：文字欄／`--output-dir`／`--output` 的相對路徑一律以 camui 的目前工作目錄
+  轉成絕對路徑後才送 camd（camd 要求絕對路徑）；空字串或指向目錄一律拒絕（結構化錯誤，不 panic）。
+  不存在的中間目錄會建立。
+- 時間軸滑桿拖曳：背景送 snapshot（舊 generation 的回應直接丟棄，慢回應不會覆蓋新選點）；
+  取消按鈕送 `cancel`（空 params＝當前任務），或直接關閉視窗／SIGTERM 使 export 連線關閉，
+  由 camd 的「連線 EOF 即取消」語義停止長任務。關窗後行程退出、camd 繼續錄影。
+- 匯出結果面板顯示 `outputs`／`gaps`／`excluded_segments`／`warnings`；錯誤一律顯示結構化
+  `{code, message, data}`（不 panic）。
+
+### `camui --headless`（CI／退出測試入口，與 GUI 共用同一個 `CamuiController`）
+
+headless 只跑一次 controller 路徑，stdout 固定輸出以下 JSON（單一物件，不隨版本增刪鍵）：
+
+| 欄位 | 內容 |
+| --- | --- |
+| `ok` | `true` 成功、`false` 失敗（失敗時 rc=2） |
+| `socket` | 解析後實際連線的 socket 路徑 |
+| `status` | `status` 結果（物件；失敗前未取得則 `null`） |
+| `timeline` | `{first_ms, last_ms, segments}`（失敗前未取得則 `null`） |
+| `snapshot` | `{at_ms, actual_ms, width, height, path, segment, segment_idr_at_ms, elapsed_ms}` 或 `null` |
+| `export` | `export` 的 `ExportReport` 物件，或 `null` |
+| `export_progress` | 收到的 progress 事件陣列（可能為空） |
+| `error` | `{code, message, data?}` 或 `null`（`code` 沿用 camipc 錯誤碼，如 `BAD_PARAMS`／`CANCELLED`／`BUSY`） |
+
+`--at-ms` 省略時取 `timeline.last_ms`；不在可用段內會 snap 到最近的可回看點。`--export`
+預設範圍是選點 ±5 秒（夾在可用範圍），`--from-ms`／`--to-ms` 可覆蓋。`--headless` 的
+`snapshot` 結果欄位與 GUI 一樣來自同一個 controller（含 IPC、ffmpeg、讀檔與 JPEG 解碼）。
+
+### 未驗邊界
+
+- 本切片沒有檔案選擇對話框（未引入 dialog crate）：路徑是文字欄＋預設命名。
+- ≤2 秒量測的是 controller 路徑（送出 snapshot → 收到 JPEG → 解碼成 RGBA，headless 可量）；
+  egui texture 上傳與實際螢幕繪製未在此環境量測（devbox／CI 無桌面）。
+- Windows／macOS 的視窗與路徑行為未驗；`camui` 只在 Linux + 既有 camipc Unix socket 上驗。
+- 即時預覽（連續串流畫面）是切片 2（k36）；設定頁（沿用／新增 IPC）是切片 3（k37），本切片不做。
+- 截圖／匯出檔案選擇與進度細節以現有 IPC 參數為限，沒有新增 camd 方法或 schema。
+
 ## 權杖紀律
 
 SViewWifi 權杖由使用者從自己的配對資料／抓包取得：
