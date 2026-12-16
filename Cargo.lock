@@ -350,6 +350,7 @@ dependencies = [
  "clap",
  "eframe",
  "image",
+ "libc",
  "rtsp-core",
  "serde_json",
 ]
