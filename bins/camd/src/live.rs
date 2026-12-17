@@ -53,6 +53,17 @@ struct GopCache {
     frame_ms: Option<u64>,
     /// 最後一個 VCL NAL 抵達時的單調時鐘。
     frame_at: Option<Instant>,
+    /// `gop[..complete_len]` 是已看到下一個畫面起頭（first_mb_in_slice=0）
+    /// 的完整畫面；結尾尚未確認完整的畫面不給解碼，避免把半張 IDR 送出去。
+    complete_len: usize,
+    complete_bytes: usize,
+    complete_frame_ms: Option<u64>,
+    complete_frame_at: Option<Instant>,
+    /// 新 IDR 過渡期（多 slice 尚未到齊）沿用的上一組完整 GOP。
+    fallback: Vec<Vec<u8>>,
+    fallback_bytes: usize,
+    fallback_frame_ms: Option<u64>,
+    fallback_frame_at: Option<Instant>,
     /// 上一個看到的 NAL 的串流毫秒（用來偵測隱式空窗）。
     last_nal_ms: Option<u64>,
     /// cache 因超過上限被清空；下一個 IDR 才恢復。
@@ -67,6 +78,14 @@ impl GopCache {
         self.bytes = 0;
         self.frame_ms = None;
         self.frame_at = None;
+        self.complete_len = 0;
+        self.complete_bytes = 0;
+        self.complete_frame_ms = None;
+        self.complete_frame_at = None;
+        self.fallback.clear();
+        self.fallback_bytes = 0;
+        self.fallback_frame_ms = None;
+        self.fallback_frame_at = None;
         self.last_nal_ms = None;
         self.overflowed = false;
     }
@@ -76,6 +95,41 @@ impl GopCache {
         self.bytes = 0;
         self.frame_ms = None;
         self.frame_at = None;
+        self.complete_len = 0;
+        self.complete_bytes = 0;
+        self.complete_frame_ms = None;
+        self.complete_frame_at = None;
+        self.fallback.clear();
+        self.fallback_bytes = 0;
+        self.fallback_frame_ms = None;
+        self.fallback_frame_at = None;
+    }
+
+    /// 新畫面（first_mb_in_slice=0）開始：目前 GOP 到此為止的畫面已完整。
+    fn promote_picture(&mut self) {
+        if self.gop.is_empty() {
+            return;
+        }
+        self.complete_len = self.gop.len();
+        self.complete_bytes = self.bytes;
+        self.complete_frame_ms = self.frame_ms;
+        self.complete_frame_at = self.frame_at;
+        self.fallback.clear();
+        self.fallback_bytes = 0;
+        self.fallback_frame_ms = None;
+        self.fallback_frame_at = None;
+    }
+
+    /// gop＋fallback 總量不超過 8 MiB：超量時先放掉過渡用的 fallback。
+    fn release_fallback_if_over(&mut self) {
+        if !self.fallback.is_empty()
+            && self.bytes.saturating_add(self.fallback_bytes) > LIVE_CACHE_MAX_BYTES
+        {
+            self.fallback.clear();
+            self.fallback_bytes = 0;
+            self.fallback_frame_ms = None;
+            self.fallback_frame_at = None;
+        }
     }
 
     fn observe(&mut self, nal: &[u8], at_ms: u64, now: Instant) {
@@ -105,14 +159,56 @@ impl GopCache {
                 }
             }
             5 => {
-                // IDR：開新 GOP（或超過上限就不留）。
+                // 同一個 IDR 畫面的多個 slice 共用同一個 timestamp：追加進目前 GOP，
+                // 不可清掉前一片；新 timestamp 或 GOP 為空時才開新 GOP。
+                // 另：某些來源（例如 camd-replay 把多 slice 拆成不同 RTP timestamp）
+                // 會讓後續 slice 的 at_ms 晚一個影格；slice header 的
+                // first_mb_in_slice > 0 代表它仍是同一張畫面的續片，且間隔在
+                // LIVE_GAP_MS 內，亦視為續片追加。
+                let same_frame = self.frame_ms == Some(at_ms) && !self.gop.is_empty();
+                let close_to_prev = self
+                    .frame_ms
+                    .is_some_and(|prev| at_ms >= prev && at_ms - prev <= LIVE_GAP_MS);
+                let continuation = !self.gop.is_empty()
+                    && close_to_prev
+                    && first_mb_in_slice(nal).is_some_and(|mb| mb > 0);
+                if same_frame || continuation {
+                    self.release_fallback_if_over();
+                    if self.bytes.saturating_add(nal.len()) > LIVE_CACHE_MAX_BYTES {
+                        self.drop_gop();
+                        self.overflowed = true;
+                        return;
+                    }
+                    self.gop.push(nal.to_vec());
+                    self.bytes += nal.len();
+                    self.frame_ms = Some(at_ms);
+                    self.frame_at = Some(now);
+                    return;
+                }
+                // 新 IDR：舊的完整畫面留作過渡期 fallback，等新畫面完整就丟。
+                if self.complete_len > 0 {
+                    self.fallback = self.gop[..self.complete_len].to_vec();
+                    self.fallback_bytes = self.complete_bytes;
+                    self.fallback_frame_ms = self.complete_frame_ms;
+                    self.fallback_frame_at = self.complete_frame_at;
+                }
                 self.gop.clear();
                 self.bytes = 0;
                 self.overflowed = false;
+                self.complete_len = 0;
+                self.complete_bytes = 0;
+                self.complete_frame_ms = None;
+                self.complete_frame_at = None;
                 if nal.len() > LIVE_CACHE_MAX_BYTES {
                     self.drop_gop();
                     self.overflowed = true;
                     return;
+                }
+                if self.fallback_bytes.saturating_add(nal.len()) > LIVE_CACHE_MAX_BYTES {
+                    self.fallback.clear();
+                    self.fallback_bytes = 0;
+                    self.fallback_frame_ms = None;
+                    self.fallback_frame_at = None;
                 }
                 self.gop.push(nal.to_vec());
                 self.bytes = nal.len();
@@ -124,6 +220,10 @@ impl GopCache {
                 if self.gop.is_empty() {
                     return;
                 }
+                if first_mb_in_slice(nal) == Some(0) {
+                    self.promote_picture();
+                }
+                self.release_fallback_if_over();
                 if self.bytes.saturating_add(nal.len()) > LIVE_CACHE_MAX_BYTES {
                     self.drop_gop();
                     self.overflowed = true;
@@ -139,6 +239,33 @@ impl GopCache {
             }
         }
     }
+}
+
+/// 解 H.264 slice header 的第一個 `ue(v)`：`first_mb_in_slice`。
+/// 只用來分辨「新畫面（0）」與「同一畫面的續片（>0）」。
+fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
+    let data = nal.get(1..)?;
+    let mut bit = 0usize;
+    let mut leading = 0u32;
+    loop {
+        let byte = *data.get(bit / 8)?;
+        if (byte >> (7 - (bit % 8))) & 1 == 1 {
+            bit += 1;
+            break;
+        }
+        leading += 1;
+        bit += 1;
+        if leading > 31 {
+            return None;
+        }
+    }
+    let mut code = 0u32;
+    for _ in 0..leading {
+        let byte = *data.get(bit / 8)?;
+        code = (code << 1) | ((byte >> (7 - (bit % 8))) & 1) as u32;
+        bit += 1;
+    }
+    Some((1u32 << leading) - 1 + code)
 }
 
 struct Shot {
@@ -256,7 +383,32 @@ impl LiveState {
             )
             .with_data(json!({ "reason": reason }))
         };
-        let (Some(frame_ms), Some(frame_at)) = (cache.frame_ms, cache.frame_at) else {
+        let current = cache.complete_len > 0
+            && cache.complete_frame_ms.is_some()
+            && cache.complete_frame_at.is_some();
+        let use_fallback = !current
+            && !cache.fallback.is_empty()
+            && cache.fallback_frame_ms.is_some()
+            && cache.fallback_frame_at.is_some();
+        let (nals, bytes, frame_ms, frame_at): (&[Vec<u8>], usize, Option<u64>, Option<Instant>) =
+            if current {
+                (
+                    &cache.gop[..cache.complete_len],
+                    cache.complete_bytes,
+                    cache.complete_frame_ms,
+                    cache.complete_frame_at,
+                )
+            } else if use_fallback {
+                (
+                    &cache.fallback[..],
+                    cache.fallback_bytes,
+                    cache.fallback_frame_ms,
+                    cache.fallback_frame_at,
+                )
+            } else {
+                ( &[][..], 0, None, None )
+            };
+        let (Some(frame_ms), Some(frame_at)) = (frame_ms, frame_at) else {
             let reason = if cache.overflowed {
                 "cache_overflow"
             } else {
@@ -264,7 +416,7 @@ impl LiveState {
             };
             return Err(no_frame(reason));
         };
-        if cache.gop.is_empty() || cache.sps.is_none() || cache.pps.is_none() {
+        if nals.is_empty() || cache.sps.is_none() || cache.pps.is_none() {
             let reason = if cache.overflowed {
                 "cache_overflow"
             } else {
@@ -286,12 +438,12 @@ impl LiveState {
                 "max_age_ms": LIVE_MAX_AGE_MS,
             })));
         }
-        let mut bitstream = Vec::with_capacity(cache.bytes + 64);
+        let mut bitstream = Vec::with_capacity(bytes + 64);
         for nal in cache
             .sps
             .iter()
             .chain(cache.pps.iter())
-            .chain(cache.gop.iter())
+            .chain(nals.iter())
         {
             bitstream.extend_from_slice(&[0, 0, 0, 1]);
             bitstream.extend_from_slice(nal);
@@ -598,6 +750,38 @@ mod tests {
         assert_eq!(cache.gop.len(), 1);
         assert_eq!(cache.gop[0], vec![0x65, 7, 7]);
         assert_eq!(cache.frame_ms, Some(1000));
+    }
+
+    #[test]
+    fn idr_multi_slice_same_timestamp_is_not_reset() {
+        let mut cache = GopCache::default();
+        cache.observe(&SPS, 100, Instant::now());
+        cache.observe(&PPS, 100, Instant::now());
+        cache.observe(&[0x65, 1, 2, 3], 100, Instant::now());
+        cache.observe(&[0x65, 4, 5, 6], 100, Instant::now());
+        assert_eq!(cache.gop.len(), 2, "same-timestamp IDR slices should append");
+        assert_eq!(cache.gop[0], vec![0x65, 1, 2, 3]);
+        assert_eq!(cache.gop[1], vec![0x65, 4, 5, 6]);
+        assert_eq!(cache.frame_ms, Some(100));
+        // 不同 timestamp 的 IDR 仍要換 GOP。
+        cache.observe(&[0x65, 7], 1000, Instant::now());
+        assert_eq!(cache.gop.len(), 1);
+        assert_eq!(cache.gop[0], vec![0x65, 7]);
+    }
+
+    #[test]
+    fn cache_appends_continuation_slice_with_nearby_timestamp() {
+        // 第一個 IDR slice：first_mb_in_slice=0（bits: 1）。
+        let mut cache = GopCache::default();
+        cache.observe(&SPS, 100, Instant::now());
+        cache.observe(&PPS, 100, Instant::now());
+        cache.observe(&[0x65, 0x88, 1, 2], 100, Instant::now());
+        // 續片：first_mb_in_slice=1（ue bits: 010），40 ms 後到（如 replay 拆幀）。
+        cache.observe(&[0x65, 0x40, 3, 4], 140, Instant::now());
+        assert_eq!(cache.gop.len(), 2, "連續 IDR 續片應追加");
+        assert_eq!(cache.frame_ms, Some(140));
+        assert_eq!(first_mb_in_slice(&[0x65, 0x88, 1]), Some(0));
+        assert_eq!(first_mb_in_slice(&[0x65, 0x40, 3]), Some(1));
     }
 
     #[test]
