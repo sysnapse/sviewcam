@@ -104,6 +104,8 @@ pub trait Backend: Send {
     ) -> Result<Value, CamuiError>;
     /// 取消當前長任務（camd 的 `cancel`，params 空＝當前任務）。
     fn cancel(&mut self) -> Result<Value, CamuiError>;
+    /// 即時預覽：請 camd 把最新 GOP 解成一張 JPEG 寫到 `output`（絕對路徑）。
+    fn live_frame(&mut self, output: &Path) -> Result<Value, CamuiError>;
 }
 
 /// 走既有 `camipc::Client` 的正式後端；每次操作開一條連線（UI 背景執行緒各自持有）。
@@ -206,5 +208,12 @@ impl Backend for IpcBackend {
 
     fn cancel(&mut self) -> Result<Value, CamuiError> {
         self.call("cancel", json!({}))
+    }
+
+    fn live_frame(&mut self, output: &Path) -> Result<Value, CamuiError> {
+        let output = output
+            .to_str()
+            .ok_or_else(|| CamuiError::Usage("輸出路徑不是有效 UTF-8".into()))?;
+        self.call("live_frame", json!({"output": output}))
     }
 }

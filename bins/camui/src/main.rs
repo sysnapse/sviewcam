@@ -1,6 +1,7 @@
 //! camui：SViewCam 桌面介面（M4 切片 1）＋ headless 控制器。
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use serde_json::{json, Value};
@@ -47,6 +48,10 @@ struct Args {
     /// 覆蓋既有輸出檔
     #[arg(long)]
     force: bool,
+
+    /// headless：跑即時預覽模式，持續指定毫秒（每 250 ms 取一幀，固定頂層鍵 live）
+    #[arg(long)]
+    live_ms: Option<u64>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -74,7 +79,7 @@ fn main() -> std::process::ExitCode {
 }
 
 /// headless 輸出固定 JSON 欄位（README 有表）：
-/// ok / socket / status / timeline / snapshot / export / export_progress / error
+/// ok / socket / status / timeline / snapshot / export / export_progress / live / error
 fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
     let mut c = CamuiController::new(socket, args.output_dir);
     let mut status: Value = Value::Null;
@@ -82,9 +87,13 @@ fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
     let mut snapshot: Value = Value::Null;
     let mut export: Value = Value::Null;
     let mut progress: Vec<Value> = Vec::new();
+    let mut live: Value = Value::Null;
     let mut error: Option<Value> = None;
 
-    let result: Result<(), CamuiError> = (|| {
+    let result: Result<(), CamuiError> = if let Some(live_ms) = args.live_ms {
+        run_live_mode(&mut c, live_ms, &mut status, &mut timeline_json, &mut live)
+    } else {
+        (|| {
         status = c.status()?;
         let timeline = c.timeline()?;
         timeline_json = json!({
@@ -137,7 +146,8 @@ fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
             });
         }
         Ok(())
-    })();
+    })()
+    };
 
     if let Err(e) = &result {
         error = Some(e.structured_json());
@@ -150,6 +160,7 @@ fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
         "snapshot": snapshot,
         "export": export,
         "export_progress": progress,
+        "live": live,
         "error": error,
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -160,4 +171,97 @@ fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
             std::process::ExitCode::from(2)
         }
     }
+}
+
+/// 即時預覽模式：每 250 ms 經同一個 controller 取一幀並解碼，持續 `live_ms`。
+fn run_live_mode(
+    c: &mut CamuiController,
+    live_ms: u64,
+    status: &mut Value,
+    timeline_json: &mut Value,
+    live: &mut Value,
+) -> Result<(), CamuiError> {
+    *status = c.status()?;
+    let timeline = c.timeline()?;
+    *timeline_json = json!({
+        "first_ms": timeline.first_ms,
+        "last_ms": timeline.last_ms,
+        "segments": timeline.segments.len(),
+    });
+    if live_ms == 0 {
+        return Err(CamuiError::Usage("--live-ms 必須大於 0".into()));
+    }
+    let path = c.default_live_path();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(live_ms);
+    let mut frames: Vec<Value> = Vec::new();
+    let mut last_error: Option<CamuiError> = None;
+    let mut seq = 0u64;
+    loop {
+        if seq > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(now)));
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        match c.live_frame_to(&path) {
+            Ok(frame) => {
+                frames.push(json!({
+                    "seq": seq,
+                    "wall_ms": start.elapsed().as_millis() as u64,
+                    "frame_ms": frame.frame_ms,
+                    "stream_now_ms": frame.stream_now_ms,
+                    "age_ms": frame.age_ms,
+                    "width": frame.width,
+                    "height": frame.height,
+                    "path": frame.output.to_string_lossy(),
+                    "bytes": frame.bytes,
+                    "decode_ms": frame.decode_ms,
+                    "elapsed_ms": frame.elapsed_ms,
+                    "sha256": frame.sha256,
+                }));
+                seq += 1;
+            }
+            Err(e) => {
+                last_error = Some(e);
+                break;
+            }
+        }
+    }
+    let count = frames.len();
+    let median_interval_ms = if count >= 2 {
+        let mut gaps: Vec<u64> = frames
+            .windows(2)
+            .map(|w| {
+                w[1]["wall_ms"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_sub(w[0]["wall_ms"].as_u64().unwrap_or(0))
+            })
+            .collect();
+        gaps.sort_unstable();
+        gaps[(gaps.len() - 1) / 2]
+    } else {
+        0
+    };
+    let mut obj = json!({
+        "duration_ms": live_ms,
+        "count": count,
+        "median_interval_ms": median_interval_ms,
+        "max_age_ms": 2000u64,
+        "frames": frames,
+        "error": Value::Null,
+    });
+    if let Some(e) = last_error {
+        let value = e.structured_json();
+        obj["error"] = value;
+        *live = obj;
+        return Err(e);
+    }
+    *live = obj;
+    Ok(())
 }

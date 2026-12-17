@@ -6,8 +6,11 @@
 //! 關閉，camd 依既有 EOF 語義取消正在跑的匯出（不另寫一套取消狀態）。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use eframe::egui;
 use serde_json::Value;
@@ -20,6 +23,24 @@ pub struct UiArgs {
     pub output_dir: PathBuf,
 }
 
+/// 一幀即時預覽的摘要（圖像本身已轉成 texture）。
+struct LiveUiInfo {
+    frame_ms: u64,
+    age_ms: u64,
+    decode_ms: u64,
+    elapsed_ms: u64,
+    width: u32,
+    height: u32,
+}
+
+enum LiveUiState {
+    Idle,
+    Waiting,
+    Ready,
+    Stale { age_ms: u64 },
+    Error(String),
+}
+
 enum WorkerMsg {
     Loaded { status: Value, timeline: Timeline },
     Snapshot { seq: u64, result: Result<PreviewResult, String> },
@@ -27,6 +48,25 @@ enum WorkerMsg {
     ExportDone(Result<Value, String>),
     CancelIssued(Result<Value, String>),
     Error(String),
+    LiveFrame {
+        gen: u64,
+        info: LiveUiInfo,
+        rgba: Vec<u8>,
+    },
+    LiveWaiting {
+        gen: u64,
+    },
+    LiveStale {
+        gen: u64,
+        age_ms: u64,
+    },
+    LiveError {
+        gen: u64,
+        text: String,
+    },
+    LiveStopped {
+        gen: u64,
+    },
 }
 
 pub struct CamuiApp {
@@ -53,6 +93,12 @@ pub struct CamuiApp {
     export_events: Vec<Value>,
     export_result: Option<Value>,
     export_error: Option<String>,
+    live_on: bool,
+    live_gen: u64,
+    live_stop: Option<Arc<AtomicBool>>,
+    live_texture: Option<egui::TextureHandle>,
+    live_info: Option<LiveUiInfo>,
+    live_state: LiveUiState,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 }
@@ -105,6 +151,12 @@ impl CamuiApp {
             export_events: Vec::new(),
             export_result: None,
             export_error: None,
+            live_on: false,
+            live_gen: 0,
+            live_stop: None,
+            live_texture: None,
+            live_info: None,
+            live_state: LiveUiState::Idle,
             rx,
             tx,
         }
@@ -171,6 +223,93 @@ impl CamuiApp {
             });
             ctx2.request_repaint();
         });
+    }
+
+    /// 開始即時預覽序列輪詢：背景執行緒一次只送一個 live_frame（前一個回來才送
+    /// 下一個），約每 250 ms 一幀；關閉開關或關窗即停。
+    fn start_live(&mut self, ctx: &egui::Context) {
+        if self.live_on {
+            return;
+        }
+        if let Some(old) = self.live_stop.take() {
+            old.store(true, Ordering::SeqCst);
+        }
+        self.live_on = true;
+        self.live_gen = self.live_gen.wrapping_add(1);
+        let gen = self.live_gen;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.live_stop = Some(Arc::clone(&stop));
+        self.live_state = LiveUiState::Waiting;
+        self.live_info = None;
+        self.live_texture = None;
+        let mut c = CamuiController::new(self.socket.clone(), self.output_dir.clone());
+        let path = c.default_live_path();
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match c.live_frame_to(&path) {
+                    Ok(frame) => {
+                        let _ = tx.send(WorkerMsg::LiveFrame {
+                            gen,
+                            info: LiveUiInfo {
+                                frame_ms: frame.frame_ms,
+                                age_ms: frame.age_ms,
+                                decode_ms: frame.decode_ms,
+                                elapsed_ms: frame.elapsed_ms,
+                                width: frame.width,
+                                height: frame.height,
+                            },
+                            rgba: frame.rgba,
+                        });
+                    }
+                    Err(e) => {
+                        let code = e.code().map(str::to_string);
+                        let fatal = match code.as_deref() {
+                            Some("NO_FRAME") => {
+                                let _ = tx.send(WorkerMsg::LiveWaiting { gen });
+                                false
+                            }
+                            Some("LIVE_STALE") => {
+                                let structured = e.structured_json();
+                                let age_ms = structured["data"]["age_ms"].as_u64().unwrap_or(0);
+                                let _ = tx.send(WorkerMsg::LiveStale { gen, age_ms });
+                                false
+                            }
+                            // BUSY：其他長任務佔用中，靜默重試。
+                            Some("BUSY") => false,
+                            _ => {
+                                let _ = tx.send(WorkerMsg::LiveError {
+                                    gen,
+                                    text: e.structured_json().to_string(),
+                                });
+                                true
+                            }
+                        };
+                        ctx2.request_repaint();
+                        if fatal {
+                            break;
+                        }
+                    }
+                }
+                ctx2.request_repaint();
+                let mut waited = 0u64;
+                while waited < 250 && !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                    waited += 10;
+                }
+            }
+            let _ = tx.send(WorkerMsg::LiveStopped { gen });
+            ctx2.request_repaint();
+        });
+    }
+
+    fn stop_live(&mut self) {
+        if let Some(stop) = self.live_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.live_on = false;
+        self.live_state = LiveUiState::Idle;
     }
 
     fn request_export(&mut self, ctx: &egui::Context) {
@@ -304,6 +443,50 @@ impl CamuiApp {
                 }
                 WorkerMsg::Error(e) => {
                     self.status_error = Some(e);
+                }
+                WorkerMsg::LiveFrame { gen, info, rgba } => {
+                    if gen != self.live_gen {
+                        continue;
+                    }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [info.width as usize, info.height as usize],
+                        &rgba,
+                    );
+                    self.live_texture = Some(ctx.load_texture(
+                        format!("live-{}", info.frame_ms),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    self.live_info = Some(info);
+                    self.live_state = LiveUiState::Ready;
+                }
+                WorkerMsg::LiveWaiting { gen } => {
+                    if gen != self.live_gen || !self.live_on {
+                        continue;
+                    }
+                    // NO_FRAME：開頭的正常等待，不是錯誤卡片。
+                    self.live_state = LiveUiState::Waiting;
+                    self.live_texture = None;
+                    self.live_info = None;
+                }
+                WorkerMsg::LiveStale { gen, age_ms } => {
+                    if gen != self.live_gen || !self.live_on {
+                        continue;
+                    }
+                    self.live_state = LiveUiState::Stale { age_ms };
+                }
+                WorkerMsg::LiveError { gen, text } => {
+                    if gen != self.live_gen {
+                        continue;
+                    }
+                    self.live_state = LiveUiState::Error(text);
+                    self.live_on = false;
+                    self.live_stop = None;
+                }
+                WorkerMsg::LiveStopped { gen } => {
+                    if gen == self.live_gen {
+                        self.live_stop = None;
+                    }
                 }
             }
         }
@@ -439,6 +622,55 @@ impl eframe::App for CamuiApp {
             }
             ui.separator();
             ui.horizontal(|ui| {
+                let label = if self.live_on {
+                    "停止即時預覽"
+                } else {
+                    "即時預覽"
+                };
+                if ui.button(label).clicked() {
+                    if self.live_on {
+                        self.stop_live();
+                    } else {
+                        self.start_live(&ctx);
+                    }
+                }
+                match &self.live_state {
+                    LiveUiState::Idle => {
+                        ui.label("即時預覽：關");
+                    }
+                    LiveUiState::Waiting => {
+                        ui.label("等待畫面");
+                        ui.spinner();
+                    }
+                    LiveUiState::Ready => {
+                        ui.label("即時預覽中");
+                    }
+                    LiveUiState::Stale { age_ms } => {
+                        ui.colored_label(
+                            egui::Color32::YELLOW,
+                            format!("畫面停滯（age {age_ms} ms > 2000 ms）"),
+                        );
+                    }
+                    LiveUiState::Error(_) => {
+                        ui.label("即時預覽：錯誤");
+                    }
+                }
+                if let Some(info) = &self.live_info {
+                    ui.label(format!(
+                        "frame={} ms age={} ms decode={} ms elapsed={} ms",
+                        info.frame_ms, info.age_ms, info.decode_ms, info.elapsed_ms
+                    ));
+                }
+            });
+            if let LiveUiState::Error(text) = &self.live_state {
+                ui.colored_label(egui::Color32::RED, format!("即時預覽錯誤：{text}"));
+            }
+            if let (Some(tex), Some(info)) = (&self.live_texture, &self.live_info) {
+                let size = egui::vec2(info.width as f32, info.height as f32);
+                ui.image((tex.id(), size));
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
                 ui.label("匯出");
                 ui.label("from_ms");
                 ui.text_edit_singleline(&mut self.export_from);
@@ -485,6 +717,16 @@ impl eframe::App for CamuiApp {
                 });
             }
         });
+    }
+}
+
+impl Drop for CamuiApp {
+    fn drop(&mut self) {
+        // 關窗：通知背景即時預覽執行緒停止；進行中的 live_frame 交由 camd 的
+        // 連線 EOF（on_disconnect）取消，不留下 ffmpeg 子程序。
+        if let Some(stop) = self.live_stop.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
     }
 }
 

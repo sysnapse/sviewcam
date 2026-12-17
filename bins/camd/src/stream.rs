@@ -68,7 +68,9 @@ pub(crate) async fn run(uri: String, token: String, shared: Arc<Shared>) {
             restart_gap_reported: false,
         };
         let mut on_event = |event: Event| apply_event(&shared, event);
+        shared.live.clear();
         let _report = run_session(&factory, &cfg, &clock, &mut sink, &mut on_event).await;
+        shared.live.clear();
 
         set_camera(&shared, |camera| {
             camera.state = CameraState::Disconnected;
@@ -92,15 +94,19 @@ fn apply_event(shared: &Shared, event: Event) {
             camera.last_error = None;
             camera.next_retry_at = None;
         }),
-        Event::Rst { reason, retry_in_ms, .. } => set_camera(shared, |camera| {
-            camera.state = CameraState::Disconnected;
-            camera.last_error = Some(format!("斷流：{reason}"));
-            camera.next_retry_at = Some(Instant::now() + Duration::from_millis(retry_in_ms));
-        }),
+        Event::Rst { reason, retry_in_ms, .. } => {
+            shared.live.clear();
+            set_camera(shared, |camera| {
+                camera.state = CameraState::Disconnected;
+                camera.last_error = Some(format!("斷流：{reason}"));
+                camera.next_retry_at = Some(Instant::now() + Duration::from_millis(retry_in_ms));
+            })
+        }
         Event::ConnectFailed { attempt, error, retry_in_ms } => {
             let waiting_for_nic =
                 error.contains("unreachable") || error.contains("Network is unreachable");
             eprintln!("camd: 相機連線失敗 #{attempt}：{error}；退避 {retry_in_ms} ms 後重試");
+            shared.live.clear();
             set_camera(shared, |camera| {
                 camera.state = if waiting_for_nic {
                     CameraState::WaitingForNic
@@ -114,11 +120,14 @@ fn apply_event(shared: &Shared, event: Event) {
         Event::Connecting { .. } => set_camera(shared, |camera| {
             camera.next_retry_at = None;
         }),
-        Event::Finished { reason } => set_camera(shared, |camera| {
-            camera.state = CameraState::Disconnected;
-            camera.last_error = Some(format!("結束：{reason}"));
-            camera.next_retry_at = None;
-        }),
+        Event::Finished { reason } => {
+            shared.live.clear();
+            set_camera(shared, |camera| {
+                camera.state = CameraState::Disconnected;
+                camera.last_error = Some(format!("結束：{reason}"));
+                camera.next_retry_at = None;
+            })
+        }
     }
 }
 
@@ -154,6 +163,8 @@ impl NalSink for RecordingSink {
         if let Some((_elapsed, last_at_ms)) = gap {
             self.restart_prev_end = Some(last_at_ms);
         }
+        // 即時預覽的記憶體 GOP cache 先更新（短鎖、不經磁碟），再進 writer。
+        self.shared.live.observe(nal, at_ms);
         let keyframe = nal.first().map(|b| b & 0x1f) == Some(5);
         if let Ok(mut ring) = self.shared.ring.lock() {
             // 空窗要等**第一個 IDR** 才算得準：串流從 P 幀續流時，ring 會等 IDR 才開段，
@@ -165,6 +176,7 @@ impl NalSink for RecordingSink {
                         let reason = format!(
                             "camd 重啟前的空窗（上次寫入 {prev_end} ms，這次等到 IDR 才開段）"
                         );
+                        self.shared.live.clear();
                         ring.gap(at_ms, gap_ms, &reason);
                     }
                     self.restart_gap_reported = true;
@@ -175,6 +187,7 @@ impl NalSink for RecordingSink {
     }
 
     fn gap(&mut self, at_ms: u64, gap_ms: u64, reason: &str) {
+        self.shared.live.clear();
         let at_ms = match self.shared.timeline.lock() {
             Ok(mut timeline) => timeline.map(at_ms).0,
             Err(_) => return,

@@ -42,6 +42,10 @@ pub enum ErrorCode {
     Cancelled,
     /// `subscribe`／`cancel` 指定的 `task_id` 不存在。
     TaskNotFound,
+    /// `live_frame` 尚無可解畫面（還沒收到 IDR，或 GOP cache 超過上限被清空）。
+    NoFrame,
+    /// `live_frame` 的快取畫面已超過可接受延遲（`LIVE_MAX_AGE_MS`）。
+    LiveStale,
 }
 
 impl ErrorCode {
@@ -57,6 +61,8 @@ impl ErrorCode {
             Self::Busy => "BUSY",
             Self::Cancelled => "CANCELLED",
             Self::TaskNotFound => "TASK_NOT_FOUND",
+            Self::NoFrame => "NO_FRAME",
+            Self::LiveStale => "LIVE_STALE",
         }
     }
 }
@@ -128,6 +134,7 @@ pub enum Method {
     Snapshot,
     Subscribe,
     Cancel,
+    LiveFrame,
 }
 
 impl Method {
@@ -140,6 +147,7 @@ impl Method {
             "snapshot" => Some(Self::Snapshot),
             "subscribe" => Some(Self::Subscribe),
             "cancel" => Some(Self::Cancel),
+            "live_frame" => Some(Self::LiveFrame),
             _ => None,
         }
     }
@@ -153,6 +161,7 @@ impl Method {
             Self::Snapshot => "snapshot",
             Self::Subscribe => "subscribe",
             Self::Cancel => "cancel",
+            Self::LiveFrame => "live_frame",
         }
     }
 }
@@ -372,6 +381,17 @@ mod tests {
             let (resp, _) = dispatch(&Echo, &line, &conn());
             assert!(resp.error.is_none(), "{method} 應可 dispatch：{resp:?}");
         }
+    }
+
+    #[test]
+    fn live_frame_method_and_error_codes_are_known() {
+        let line = r#"{"id":9,"proto_version":1,"method":"live_frame"}"#;
+        let (resp, _) = dispatch(&Echo, line, &conn());
+        assert!(resp.error.is_none(), "live_frame 應可 dispatch：{resp:?}");
+        assert_eq!(ErrorCode::NoFrame.as_str(), "NO_FRAME");
+        assert_eq!(ErrorCode::LiveStale.as_str(), "LIVE_STALE");
+        assert_eq!(serde_json::to_string(&ErrorCode::NoFrame).unwrap(), "\"NO_FRAME\"");
+        assert_eq!(serde_json::to_string(&ErrorCode::LiveStale).unwrap(), "\"LIVE_STALE\"");
     }
 
     #[test]

@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::net::UnixListener;
 
+pub mod live;
 pub mod lock;
 mod stream;
 mod tasks;
@@ -116,8 +117,10 @@ pub struct Shared {
     pub timeline: Mutex<timeline::TimelineClock>,
     /// 長任務（export／snapshot）的註冊與取消。
     pub tasks: tasks::Tasks,
-    /// export／snapshot 用的 ffmpeg。
+    /// export／snapshot／live_frame 用的 ffmpeg。
     pub ffmpeg: PathBuf,
+    /// k36 即時預覽：記憶體 GOP cache 與單一 live slot。
+    pub live: live::LiveState,
 }
 
 /// 相機狀態快照。
@@ -156,6 +159,7 @@ impl Shared {
             timeline: Mutex::new(timeline),
             tasks: tasks::Tasks::new(),
             ffmpeg,
+            live: live::LiveState::new(),
         }
     }
 
@@ -188,11 +192,13 @@ impl RpcHandler for Daemon {
             Method::Snapshot => self.snapshot(params, conn),
             Method::Subscribe => self.subscribe(params, conn),
             Method::Cancel => self.cancel_task(params),
+            Method::LiveFrame => live::handle_live_frame(&self.shared, params, conn),
         }
     }
 
     fn on_disconnect(&self, conn_id: u64) {
         self.shared.tasks.cancel_for_conn(conn_id);
+        self.shared.live.cancel_for_conn(conn_id);
     }
 }
 
@@ -744,6 +750,9 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
         _ = shutdown => {}
     }
 
+    // 先取消進行中的 live_frame 並等它收掉子程序（最多 1 秒），再收段。
+    shared.live.cancel_all();
+    let _ = shared.live.wait_idle(Duration::from_secs(1));
     // 拉流執行緒會隨 process 結束一起收；先關當前段再刪 socket。
     if let Ok(mut ring) = shared.ring.lock() {
         let _ = ring.finish();
