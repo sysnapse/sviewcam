@@ -185,12 +185,12 @@ impl Method {
 /// 這條連線已關閉，不影響 camd 或其他連線。
 pub struct Conn {
     pub id: u64,
-    writer: Option<Mutex<std::os::unix::net::UnixStream>>,
+    writer: Option<Mutex<crate::transport::Stream>>,
     closed: AtomicBool,
 }
 
 impl Conn {
-    pub fn new(id: u64, writer: std::os::unix::net::UnixStream) -> Self {
+    pub fn new(id: u64, writer: crate::transport::Stream) -> Self {
         Self {
             id,
             writer: Some(Mutex::new(writer)),
@@ -234,7 +234,7 @@ impl Conn {
         let result = writer
             .write_all(text.as_bytes())
             .and_then(|_| writer.write_all(b"\n"))
-            .and_then(|_| writer.flush());
+            .and_then(|_| crate::transport::flush_stream(&mut writer));
         if result.is_err() {
             self.closed.store(true, Ordering::SeqCst);
             return false;

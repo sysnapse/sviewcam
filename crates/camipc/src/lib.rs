@@ -13,6 +13,7 @@ pub mod report;
 pub mod proto;
 pub mod server;
 pub mod token;
+pub mod transport;
 
 pub use client::Client;
 pub use path::resolve_socket;

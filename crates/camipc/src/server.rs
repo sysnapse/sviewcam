@@ -1,4 +1,4 @@
-//! 每連線一個 thread 的 Unix socket 伺服器；協定邏輯在 [`crate::proto`]。
+//! 每連線一個 thread 的伺服器；Unix 用 Unix domain socket，Windows 用同步 named pipe。
 //!
 //! 連線之間互不影響：某條連線壞掉、太慢或送超長行，只關那一條，camd 繼續服務。
 //!
@@ -10,35 +10,241 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::net::UnixListener;
-
 use crate::proto::{dispatch, Conn, ErrorCode, ErrorObj, Response, RpcHandler, MAX_LINE_BYTES};
+use crate::transport::Stream;
 
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
 
+/// Unix socket／named pipe 的 listener 抽象；`bind` 之後交給 [`serve`]。
+#[cfg(unix)]
+pub struct Listener(tokio::net::UnixListener);
+
+#[cfg(unix)]
+impl Listener {
+    pub fn bind(path: &std::path::Path) -> std::io::Result<Self> {
+        tokio::net::UnixListener::bind(path).map(Self)
+    }
+}
+
+#[cfg(windows)]
+pub struct Listener {
+    name: Vec<u16>,
+    ctrl: Arc<PipeCtrl>,
+}
+
+#[cfg(windows)]
+struct PipeCtrl {
+    stop: std::sync::atomic::AtomicBool,
+    handle: std::sync::Mutex<Option<usize>>,
+}
+
+#[cfg(windows)]
+impl Listener {
+    pub fn bind(path: &std::path::Path) -> std::io::Result<Self> {
+        use crate::transport::win;
+        let name = crate::transport::wide_path(path);
+        let handle = unsafe {
+            win::CreateNamedPipeW(
+                name.as_ptr(),
+                win::PIPE_ACCESS_DUPLEX | win::FILE_FLAG_FIRST_PIPE_INSTANCE,
+                win::PIPE_TYPE_BYTE | win::PIPE_READMODE_BYTE | win::PIPE_WAIT,
+                win::PIPE_UNLIMITED_INSTANCES,
+                256 * 1024,
+                256 * 1024,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == win::INVALID_HANDLE_VALUE {
+            let err = unsafe { win::GetLastError() };
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
+        Ok(Self {
+            name,
+            ctrl: Arc::new(PipeCtrl {
+                stop: std::sync::atomic::AtomicBool::new(false),
+                handle: std::sync::Mutex::new(Some(handle as usize)),
+            }),
+        })
+    }
+}
+
 /// 持續 accept，直到 listener 出錯（或呼叫端 select 結束）。
-pub async fn serve(listener: UnixListener, handler: Arc<dyn RpcHandler>) {
-    loop {
-        match listener.accept().await {
-            Ok((stream, _addr)) => {
-                let handler = Arc::clone(&handler);
-                let Ok(stream) = stream.into_std() else {
-                    continue;
-                };
-                // tokio 的 socket 是 non-blocking；轉成 std 後要切回 blocking，
-                // 否則讀取迴圈會在沒有資料時拿到 EAGAIN（實測：第二個請求必定失敗）。
-                if stream.set_nonblocking(false).is_err() {
-                    continue;
+pub async fn serve(listener: Listener, handler: Arc<dyn RpcHandler>) {
+    #[cfg(unix)]
+    {
+        let listener = listener.0;
+        loop {
+            match listener.accept().await {
+                Ok((stream, _addr)) => {
+                    let handler = Arc::clone(&handler);
+                    let Ok(stream) = stream.into_std() else {
+                        continue;
+                    };
+                    // tokio 的 socket 是 non-blocking；轉成 std 後要切回 blocking，
+                    // 否則讀取迴圈會在沒有資料時拿到 EAGAIN（實測：第二個請求必定失敗）。
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    let _ = std::thread::Builder::new()
+                        .name("camipc-conn".to_string())
+                        .spawn(move || handle_connection(stream, handler));
                 }
-                let _ = std::thread::Builder::new()
-                    .name("camipc-conn".to_string())
-                    .spawn(move || handle_connection(stream, handler));
-            }
-            Err(_) => {
-                // accept 失敗（例如 EMFILE）不應該讓 camd 直接死；短暫退避後再試。
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                Err(_) => {
+                    // accept 失敗（例如 EMFILE）不應該讓 camd 直接死；短暫退避後再試。
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
         }
+    }
+    #[cfg(windows)]
+    {
+        windows_serve(listener, handler).await;
+    }
+}
+
+/// Windows：accept thread 阻塞在 `ConnectNamedPipe`；`serve` future 則 await pending，
+/// 被 `tokio::select!` 取消時由 `StopGuard` 關閉目前 listen handle，讓 accept thread 結束。
+#[cfg(windows)]
+struct StopGuard(Arc<PipeCtrl>);
+
+#[cfg(windows)]
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::SeqCst);
+        let handle = self
+            .0
+            .handle
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(addr) = handle {
+            unsafe {
+                crate::transport::win::CloseHandle(addr as crate::transport::win::Handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn windows_serve(listener: Listener, handler: Arc<dyn RpcHandler>) {
+    let guard = StopGuard(Arc::clone(&listener.ctrl));
+    let ctrl = listener.ctrl;
+    let name = listener.name;
+    let spawned = std::thread::Builder::new()
+        .name("camipc-accept".to_string())
+        .spawn(move || accept_loop(name, ctrl, handler));
+    if spawned.is_err() {
+        eprintln!("camipc: 無法建立 named pipe accept thread");
+        return;
+    }
+    let _guard = guard;
+    std::future::pending::<()>().await;
+}
+
+#[cfg(windows)]
+fn create_pipe_instance(name: &[u16]) -> std::io::Result<crate::transport::win::Handle> {
+    use crate::transport::win;
+    let handle = unsafe {
+        win::CreateNamedPipeW(
+            name.as_ptr(),
+            win::PIPE_ACCESS_DUPLEX,
+            win::PIPE_TYPE_BYTE | win::PIPE_READMODE_BYTE | win::PIPE_WAIT,
+            win::PIPE_UNLIMITED_INSTANCES,
+            256 * 1024,
+            256 * 1024,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == win::INVALID_HANDLE_VALUE {
+        let err = unsafe { win::GetLastError() };
+        Err(std::io::Error::from_raw_os_error(err as i32))
+    } else {
+        Ok(handle)
+    }
+}
+
+#[cfg(windows)]
+fn accept_loop(name: Vec<u16>, ctrl: Arc<PipeCtrl>, handler: Arc<dyn RpcHandler>) {
+    use crate::transport::win;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+
+    loop {
+        if ctrl.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let handle = {
+            let existing = ctrl.handle.lock().ok().and_then(|slot| *slot);
+            match existing {
+                Some(addr) => addr as win::Handle,
+                None => {
+                    if ctrl.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match create_pipe_instance(&name) {
+                        Ok(handle) => {
+                            if let Ok(mut slot) = ctrl.handle.lock() {
+                                *slot = Some(handle as usize);
+                            }
+                            handle
+                        }
+                        Err(e) => {
+                            if ctrl.stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            eprintln!("camipc: 建立 named pipe instance 失敗：{e}");
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    }
+                }
+            }
+        };
+
+        // 安全：handle 由 CreateNamedPipeW 回傳且仍由 ctrl 持有，直到成功連線後才取走。
+        let connected = unsafe { win::ConnectNamedPipe(handle, std::ptr::null_mut()) };
+        let err = if connected == 0 {
+            Some(unsafe { win::GetLastError() })
+        } else {
+            None
+        };
+        if connected != 0 || err == Some(win::ERROR_PIPE_CONNECTED) {
+            let taken = ctrl.handle.lock().ok().and_then(|mut slot| slot.take());
+            let Some(addr) = taken else {
+                // StopGuard 已關掉 handle。
+                break;
+            };
+            if ctrl.stop.load(Ordering::SeqCst) {
+                unsafe {
+                    win::CloseHandle(addr as win::Handle);
+                }
+                break;
+            }
+            let raw: RawHandle = addr as RawHandle;
+            let stream: Stream = unsafe { std::fs::File::from_raw_handle(raw) };
+            let handler = Arc::clone(&handler);
+            let _ = std::thread::Builder::new()
+                .name("camipc-conn".to_string())
+                .spawn(move || handle_connection(stream, handler));
+            continue;
+        }
+
+        let taken = ctrl.handle.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(addr) = taken {
+            unsafe {
+                win::CloseHandle(addr as win::Handle);
+            }
+        }
+        if ctrl.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(err) = err {
+            if err != win::ERROR_PIPE_CONNECTED {
+                eprintln!("camipc: ConnectNamedPipe 失敗（error {err}）；稍後重試");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -51,23 +257,85 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::
 }
 
 /// 讀一條連線直到 EOF；每個請求在獨立 thread 執行，長任務不會擋住讀取。
-fn handle_connection(stream: std::os::unix::net::UnixStream, handler: Arc<dyn RpcHandler>) {
+#[cfg(windows)]
+fn read_request_windows(stream: &mut Stream, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+    use crate::transport::win;
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+
+    let handle = stream.as_raw_handle() as win::Handle;
+    let limit = (MAX_LINE_BYTES + 2) as usize;
+    loop {
+        let mut avail: u32 = 0;
+        // 同步 pipe 的 file object 會序列化 I/O：讀取端若一直掛著阻塞的 ReadFile，
+        // 另一條重複 handle 的 WriteFile 就會等它，造成「等回應 vs 等下一請求」死鎖。
+        // 先 Peek，確定有資料才做一次會立刻返回的 ReadFile，讀取端就不會長期佔住 file object。
+        let ok = unsafe {
+            win::PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { win::GetLastError() };
+            if err == win::ERROR_BROKEN_PIPE || err == win::ERROR_PIPE_NOT_CONNECTED {
+                return Ok(0);
+            }
+            return Err(std::io::Error::from_raw_os_error(err as i32));
+        }
+        if avail == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let space = limit.saturating_sub(buf.len());
+        if space == 0 {
+            return Ok(buf.len());
+        }
+        let want = (avail as usize).min(space).max(1);
+        let mut tmp = vec![0u8; want];
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            return Ok(buf.len());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.contains(&b'\n') || buf.len() >= limit {
+            return Ok(buf.len());
+        }
+    }
+}
+
+fn handle_connection(stream: Stream, handler: Arc<dyn RpcHandler>) {
     let id = NEXT_CONN.fetch_add(1, Ordering::SeqCst);
+    #[cfg(unix)]
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let writer = match stream.try_clone() {
-        Ok(writer) => writer,
-        Err(_) => return,
+    let Ok(writer) = stream.try_clone() else {
+        return;
     };
     let conn = Arc::new(Conn::new(id, writer));
+    #[cfg(unix)]
     let mut reader = BufReader::new(stream);
+    #[cfg(windows)]
+    let mut stream = stream;
     let mut buf = Vec::new();
 
     loop {
         buf.clear();
-        match read_line_bounded(&mut reader, &mut buf) {
-            Ok(0) => {
-                break;
+        let read = {
+            #[cfg(unix)]
+            {
+                read_line_bounded(&mut reader, &mut buf)
             }
+            #[cfg(windows)]
+            {
+                read_request_windows(&mut stream, &mut buf)
+            }
+        };
+        match read {
+            Ok(0) => break,
             Ok(_) => {}
             Err(_) => break,
         }
@@ -122,7 +390,7 @@ fn handle_connection(stream: std::os::unix::net::UnixStream, handler: Arc<dyn Rp
     handler.on_disconnect(id);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::proto::{Conn, Method};
