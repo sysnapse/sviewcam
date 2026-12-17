@@ -1,0 +1,29 @@
+SViewCam Windows x86_64 — Third-Party Notices / 第三方元件告知
+
+本發佈包（sviewcam-windows-x86_64.zip）包含下列第三方二進位檔案：
+
+1. FFmpeg（ffmpeg.exe、ffprobe.exe）
+   - 版本／建置：FFmpeg n8.1.4-41-gffe6cbcbb3，BtbN/FFmpeg-Builds
+     win64 GPL static build（ffmpeg-n8.1.4-41-gffe6cbcbb3-win64-gpl-8.1.zip）
+   - 建置來源（未修改原樣轉散布）：
+     https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-16-13-58
+   - 上游原始碼：
+     https://github.com/FFmpeg/FFmpeg/tree/ffe6cbcbb34c2e352d18ca16b998e4887354a418
+     版本：n8.1.4-41-gffe6cbcbb3；git describe 的 commit 是
+     ffe6cbcbb34c2e352d18ca16b998e4887354a418（前綴 g 為 git describe 標記，不是 SHA 的一部分）。
+   - 對應原始碼附件（與本 Release 同位置）：
+     - ffmpeg-source-gffe6cbcbb3.tar.gz
+       https://github.com/FFmpeg/FFmpeg/archive/ffe6cbcbb34c2e352d18ca16b998e4887354a418.tar.gz
+     - ffmpeg-build-scripts-autobuild-2026-12-16-13-58.tar.gz
+       https://github.com/FFmpeg-Builds/FFmpeg-Builds/archive/refs/tags/autobuild-2026-12-16-13-58.tar.gz
+   - 授權：GPLv3（全文見同包 FFmpeg-LICENSE.txt，取自 BtbN build zip 的 LICENSE.txt）。
+     FFmpeg 為獨立程式，以未修改二進位形式散布；原始碼依 GPLv3 提供於上述來源與附件。
+   - 本專案以獨立行程呼叫 ffmpeg.exe／ffprobe.exe（截圖、匯出、探測），未修改 FFmpeg
+     原始碼，亦未將 FFmpeg 程式碼連結進本專案二進位。
+
+2. Rust 第三方 crate
+   - 本專案原始碼依賴 Cargo.lock 所列各 crate；各 crate 依其各自授權條款散布。
+     完整依賴清單見原始碼庫的 Cargo.lock（https://github.com/sysnapse/sviewcam）。
+     本二進位包不另附其原始碼，僅包含編譯後的 camui.exe、camd.exe、camctl.exe。
+
+本告知不代表對第三方元件提供任何保證；各元件依其各自授權條款提供。
