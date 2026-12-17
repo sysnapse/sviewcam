@@ -1,0 +1,292 @@
+name: Windows Release
+
+# k43：Windows x86_64 打包（Release build → zip → smoke → artifact / GitHub Release）。
+# 釘版的 BtbN/FFmpeg-Builds 靜態 build：`latest` 會移動，所以用 dated tag + sha256。
+# 正式發佈只走 workflow_dispatch（在 main 上）：artifact 模式只上傳 Actions artifact，
+# draft / prerelease 模式才會建立或更新 GitHub Release。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag"
+        required: true
+        default: "v0.1.0-windows.1"
+        type: string
+      mode:
+        description: "artifact / draft / prerelease"
+        required: true
+        default: artifact
+        type: choice
+        options:
+          - artifact
+          - draft
+          - prerelease
+
+concurrency:
+  group: windows-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FFMPEG_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-16-13-58/ffmpeg-n8.1.4-41-gffe6cbcbb3-win64-gpl-8.1.zip
+  FFMPEG_SHA256: 2ccea6f639a37ca7fa8961513bec0ac23ec1e15e2aa95c16b8404fe0640802ce
+  # 原始碼對應：n8.1.4-41-gffe6cbcbb3 的 commit 是 ffe6cbcbb34c2e352d18ca16b998e4887354a418
+  # （`g` 是 git describe 前綴，不是 SHA 的一部分）。
+  FFMPEG_SOURCE_URL: https://github.com/FFmpeg/FFmpeg/archive/ffe6cbcbb34c2e352d18ca16b998e4887354a418.tar.gz
+  FFMPEG_BUILD_SCRIPTS_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/archive/refs/tags/autobuild-2026-12-16-13-58.tar.gz
+  RELEASE_TAG: ${{ inputs.tag || 'v0.1.0-windows.1' }}
+
+jobs:
+  build:
+    name: windows release build + package + smoke
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+            ${{ runner.os }}-cargo-
+
+      - name: Download pinned ffmpeg and GPL source archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ffDir = Join-Path $env:RUNNER_TEMP "ffmpeg-release"
+          New-Item -ItemType Directory -Force -Path $ffDir | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+          Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:FFMPEG_SHA256) {
+            Write-Error "ffmpeg sha256 不符：預期 $($env:FFMPEG_SHA256)，實際 $actual"
+            exit 1
+          }
+          Expand-Archive -Path $zip -DestinationPath $ffDir -Force
+          $ffmpeg = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $ffmpeg) { Write-Error "zip 內找不到 ffmpeg.exe"; exit 1 }
+          $ffprobe = Join-Path $ffmpeg.DirectoryName "ffprobe.exe"
+          if (-not (Test-Path $ffprobe)) { Write-Error "zip 內找不到 ffprobe.exe"; exit 1 }
+          $license = Get-ChildItem -Path $ffDir -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
+          if (-not $license) { Write-Error "zip 內找不到 LICENSE.txt"; exit 1 }
+          Write-Host "ffmpeg dir: $($ffmpeg.DirectoryName)"
+          Write-Host "LICENSE.txt: $($license.FullName) ($($license.Length) bytes)"
+          $head = Get-Content -Path $license.FullName -TotalCount 3
+          Write-Host "LICENSE head: $($head -join ' | ')"
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP "release-src") | Out-Null
+          $src1 = Join-Path $env:RUNNER_TEMP "release-src\ffmpeg-source-gffe6cbcbb3.tar.gz"
+          $src2 = Join-Path $env:RUNNER_TEMP "release-src\ffmpeg-build-scripts-autobuild-2026-12-16-13-58.tar.gz"
+          Invoke-WebRequest -Uri $env:FFMPEG_SOURCE_URL -OutFile $src1
+          Invoke-WebRequest -Uri $env:FFMPEG_BUILD_SCRIPTS_URL -OutFile $src2
+          foreach ($src in @($src1, $src2)) {
+            $len = (Get-Item $src).Length
+            if ($len -lt 10000) { Write-Error "source archive 太小：$src ($len bytes)"; exit 1 }
+            Write-Host "source $(Split-Path -Leaf $src): $len bytes sha256=$((Get-FileHash -Path $src -Algorithm SHA256).Hash.ToLowerInvariant())"
+            $entries = & tar.exe -tzf $src
+            if ($LASTEXITCODE -ne 0 -or -not $entries) { Write-Error "source archive 無法列出：$src"; exit 1 }
+            Write-Host "  entries: $($entries.Count) first: $($entries[0])"
+          }
+
+      - name: cargo build --release --workspace --bins
+        run: cargo build --release --locked --workspace --bins
+
+      - name: Stage package, --help smoke, PE check, zip and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
+          $stage = Join-Path $dist "stage"
+          $helpDir = Join-Path $dist "help"
+          Remove-Item -Recurse -Force $dist -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stage, $helpDir, (Join-Path $dist "src") | Out-Null
+
+          $ffDir = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "ffmpeg-release") -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffmpegDir = $ffDir.DirectoryName
+          $license = Get-ChildItem -Path (Join-Path $env:RUNNER_TEMP "ffmpeg-release") -Recurse -Filter "LICENSE.txt" | Select-Object -First 1
+          Copy-Item "$env:GITHUB_WORKSPACE\target\release\camui.exe" $stage
+          Copy-Item "$env:GITHUB_WORKSPACE\target\release\camd.exe" $stage
+          Copy-Item "$env:GITHUB_WORKSPACE\target\release\camctl.exe" $stage
+          Copy-Item (Join-Path $ffmpegDir "ffmpeg.exe") $stage
+          Copy-Item (Join-Path $ffmpegDir "ffprobe.exe") $stage
+          Copy-Item $license.FullName (Join-Path $stage "FFmpeg-LICENSE.txt")
+          Copy-Item "$env:GITHUB_WORKSPACE\README-Windows.md" $stage
+          Copy-Item "$env:GITHUB_WORKSPACE\THIRD_PARTY_NOTICES.txt" $stage
+
+          $expected = @("camui.exe","camd.exe","camctl.exe","ffmpeg.exe","ffprobe.exe","README-Windows.md","THIRD_PARTY_NOTICES.txt","FFmpeg-LICENSE.txt") | Sort-Object
+          $actualList = (Get-ChildItem -Path $stage | Select-Object -ExpandProperty Name) | Sort-Object
+          $diff = Compare-Object $expected $actualList
+          if ($diff) { Write-Error "stage 清單不符預期：$($diff | Out-String)"; exit 1 }
+          Write-Host "STAGE_FILES:"
+          Get-ChildItem -Path $stage | Sort-Object Name | ForEach-Object { Write-Host ("  {0} {1} bytes" -f $_.Name, $_.Length) }
+
+          # --help smoke：全部用打包內 exe，非 0 退出即失敗，輸出存檔並印出。
+          foreach ($name in @("camd","camctl","camui")) {
+            $exe = Join-Path $stage "$name.exe"
+            $helpFile = Join-Path $helpDir "$name-help.txt"
+            & $exe --help *> $helpFile
+            if ($LASTEXITCODE -ne 0) { Write-Error "$name --help failed (exit $LASTEXITCODE)"; exit 1 }
+            Write-Host "----- $name.exe --help -----"
+            Get-Content -Path $helpFile | ForEach-Object { Write-Host $_ }
+          }
+
+          # PE x86_64 檢查（MZ、PE\0\0、machine 0x8664）。
+          foreach ($exeName in @("camui.exe","camd.exe","camctl.exe","ffmpeg.exe","ffprobe.exe")) {
+            $path = Join-Path $stage $exeName
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            if ($bytes.Length -lt 0x40 -or $bytes[0] -ne 0x4D -or $bytes[1] -ne 0x5A) {
+              Write-Error "PE 失敗（MZ）：$exeName"; exit 1
+            }
+            $peOff = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ($bytes[$peOff] -ne 0x50 -or $bytes[$peOff+1] -ne 0x45 -or $bytes[$peOff+2] -ne 0 -or $bytes[$peOff+3] -ne 0) {
+              Write-Error "PE 失敗（PE signature）：$exeName"; exit 1
+            }
+            $machine = [BitConverter]::ToUInt16($bytes, $peOff + 4)
+            if ($machine -ne 0x8664) {
+              Write-Error "PE machine 不符（預期 0x8664）：$exeName 實際 0x$($machine.ToString('x4'))"; exit 1
+            }
+            Write-Host ("PE_OK {0} machine=0x{1:x4} bytes={2}" -f $exeName, $machine, $bytes.Length)
+          }
+
+          $zipPath = Join-Path $dist "sviewcam-windows-x86_64.zip"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($stage, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumPath = Join-Path $dist "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumPath, "$zipHash  sviewcam-windows-x86_64.zip`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Host "ZIP_SHA256=$zipHash"
+          Get-Content -Path $sumPath | ForEach-Object { Write-Host "SHA256SUMS: $_" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $entries = [System.IO.Compression.ZipFile]::OpenRead($zipPath).Entries | ForEach-Object { $_.FullName }
+          Write-Host "ZIP_ENTRIES: $($entries -join ', ')"
+          if ($entries.Count -ne 8) { Write-Error "zip 內不是 8 個檔案：$($entries.Count)"; exit 1 }
+
+          Copy-Item (Join-Path $env:RUNNER_TEMP "release-src\*.tar.gz") (Join-Path $dist "src")
+
+      - name: Headless e2e smoke with packaged exes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $smokeLog = Join-Path $env:GITHUB_WORKSPACE "dist\smoke.log"
+          $work = Join-Path $env:RUNNER_TEMP "sviewcam-release-smoke"
+          Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          & pwsh -NoProfile -File "$env:GITHUB_WORKSPACE\scripts\windows-release-smoke.ps1" `
+            -StageDir "$env:GITHUB_WORKSPACE\dist\stage" `
+            -ReplayExe "$env:GITHUB_WORKSPACE\target\release\camd-replay.exe" `
+            -WorkDir $work *>&1 | Tee-Object -FilePath $smokeLog
+          if ($LASTEXITCODE -ne 0) { Write-Error "smoke 失敗（exit $LASTEXITCODE）"; exit 1 }
+          if (-not (Select-String -Path $smokeLog -Pattern "^WINDOWS_RELEASE_SMOKE_REPORT segments=\d+ snapshot_bytes=\d+ export_bytes=\d+")) {
+            Write-Error "smoke log 缺少 WINDOWS_RELEASE_SMOKE_REPORT"; exit 1
+          }
+          if (-not (Select-String -Path $smokeLog -Pattern "^SMOKE_OK$")) {
+            Write-Error "smoke log 缺少 SMOKE_OK"; exit 1
+          }
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sviewcam-windows-x86_64
+          path: |
+            dist/sviewcam-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+            dist/help/*.txt
+            dist/smoke.log
+            dist/src/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.mode != 'artifact'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sviewcam-windows-x86_64
+          path: dist
+
+      - name: Create or update release and upload assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = $env:RELEASE_TAG
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
+          $mode = $env:MODE
+          $expectDraft = $false
+          $expectPrerelease = $false
+          if ($mode -eq "draft") { $expectDraft = $true }
+          elseif ($mode -eq "prerelease") { $expectPrerelease = $true }
+          else { Write-Error "未知 mode：$mode"; exit 1 }
+          $title = "SViewCam $tag (Windows x86_64 preview)"
+          $assets = @(
+            (Join-Path $dist "sviewcam-windows-x86_64.zip"),
+            (Join-Path $dist "SHA256SUMS.txt"),
+            (Join-Path $dist "src\ffmpeg-source-gffe6cbcbb3.tar.gz"),
+            (Join-Path $dist "src\ffmpeg-build-scripts-autobuild-2026-12-16-13-58.tar.gz")
+          )
+          foreach ($a in $assets) {
+            if (-not (Test-Path $a)) { Write-Error "缺少附件：$a"; exit 1 }
+          }
+          & gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $tag 已存在，上傳／覆蓋附件並依 mode=$mode 更新狀態、title 與 notes"
+            & gh release upload $tag @assets --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { Write-Error "gh release upload 失敗"; exit 1 }
+            $editArgs = @(
+              "release","edit",$tag,
+              "--repo",$env:GITHUB_REPOSITORY,
+              "--title",$title,
+              "--notes-file","packaging/windows/release-notes.md"
+            )
+            if ($expectDraft) { $editArgs += @("--draft=true","--prerelease=false") }
+            else { $editArgs += @("--draft=false","--prerelease=true") }
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { Write-Error "gh release edit 失敗"; exit 1 }
+          } else {
+            $args = @(
+              "release","create",$tag,
+              $assets[0],$assets[1],$assets[2],$assets[3],
+              "--repo",$env:GITHUB_REPOSITORY,
+              "--target",$env:GITHUB_SHA,
+              "--title",$title,
+              "--notes-file","packaging/windows/release-notes.md"
+            )
+            if ($expectDraft) { $args += "--draft" }
+            else { $args += "--prerelease" }
+            & gh @args
+            if ($LASTEXITCODE -ne 0) { Write-Error "gh release create 失敗"; exit 1 }
+          }
+          $json = & gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,isPrerelease,tagName,url,assets
+          if ($LASTEXITCODE -ne 0) { Write-Error "gh release view 失敗"; exit 1 }
+          Write-Host $json
+          $rel = (($json -join "`n") | ConvertFrom-Json)
+          if ($rel.tagName -ne $tag) { Write-Error "release tag 不符：預期 $tag，實際 $($rel.tagName)"; exit 1 }
+          if ([bool]$rel.isDraft -ne $expectDraft -or [bool]$rel.isPrerelease -ne $expectPrerelease) {
+            Write-Error "release 狀態不符 mode=$mode：isDraft=$($rel.isDraft) isPrerelease=$($rel.isPrerelease)（預期 isDraft=$expectDraft isPrerelease=$expectPrerelease）"; exit 1
+          }
+          Write-Host "RELEASE_STATE_OK tag=$tag mode=$mode isDraft=$($rel.isDraft) isPrerelease=$($rel.isPrerelease)"
