@@ -20,7 +20,7 @@ fn bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
         if ancestor.file_name().is_some_and(|n| n == "target") {
-            let candidate = ancestor.join("debug").join(name);
+            let candidate = ancestor.join("debug").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return candidate;
             }
@@ -54,6 +54,24 @@ fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/m1")
         .join(name)
+}
+
+fn test_socket(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        dir.join("camd.sock")
+    }
+    #[cfg(windows)]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        dir.hash(&mut h);
+        PathBuf::from(format!(
+            r"\\.\pipe\sviewcam-test-{}-{:016x}",
+            std::process::id(),
+            h.finish()
+        ))
+    }
 }
 
 fn record_fixture(fixture_name: &str, data_dir: &Path) {
@@ -175,7 +193,7 @@ fn runtime_retain_change_trims_old_segments_and_expand_does_not_restore() {
         initial_files.len()
     );
 
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir);
     let config_file = dir.join("config.json");
     let daemon = Daemon::start(&dir, &socket, &config_file, Some(15));
 

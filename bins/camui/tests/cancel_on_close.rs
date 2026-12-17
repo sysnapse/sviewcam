@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k16 切片 1：匯出中關閉 camui（SIGTERM／行程退出）或按取消（cancel 請求）。
 //!
 //! 用 `ac1_six_min.jsonl` 經 `replay --record-dir` 快速寫出約 200 秒素材，

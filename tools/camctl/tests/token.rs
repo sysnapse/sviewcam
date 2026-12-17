@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! `camctl token set`：只從 stdin 讀、不印權杖、寫 0600 檔與 0700 新目錄。
 //! （camd 端 `--token-file` 的拒絕條件見 `bins/camd/tests/token_file.rs`。）
 

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! AC② 無桌面、無相機／無網路：camd 不退出、`status` 可回應、stderr 印出退避序列。
 //! 退避值取自 session 實際 sleep 的同一個值（`Event::ConnectFailed.retry_in_ms`），
 //! 這裡同時驗「log 的行」與「實際重試間隔」相稱（±30%）。

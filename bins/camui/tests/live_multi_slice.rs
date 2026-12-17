@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k36 F1：真多 slice（x264 `slices=2`）IDR 經 `live_frame` 不可只留最後一片。
 //!
 //! 用靜態 `smptebars` 以 lossless（`-qp 0`）各產一份單 slice 與 `slices=2` 的

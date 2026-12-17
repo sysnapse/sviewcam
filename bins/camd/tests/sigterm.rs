@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k30 item 6：SIGTERM 收工要關好最後一段、不留 `.part`、索引列與磁碟 `.mkv` 一致，
 //! 且 process 結束後檔案不再變動（stream 執行緒不能偷偷再寫）。
 //!
@@ -20,7 +22,7 @@ fn bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
         if ancestor.file_name().is_some_and(|n| n == "target") {
-            let candidate = ancestor.join("debug").join(name);
+            let candidate = ancestor.join("debug").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return candidate;
             }
@@ -29,11 +31,11 @@ fn bin(name: &str) -> PathBuf {
     }
     let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/debug")
-        .join(name);
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if candidate.is_file() {
         return candidate;
     }
-    exe.parent().unwrap().join(name)
+    exe.parent().unwrap().join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn require_bin(name: &str) -> PathBuf {

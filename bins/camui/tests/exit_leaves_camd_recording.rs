@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k16 切片 1：camui（headless）退出後 camd 繼續錄影。
 //!
 //! 真 camd-replay --h264 餵真 camd；中途開 camui headless 截圖後退出，斷言

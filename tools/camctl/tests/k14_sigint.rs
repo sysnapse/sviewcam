@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Ctrl-C：camctl 必須真的把 ffmpeg child 砍掉、回 130、且不留暫存檔。
 //!
 //! 用假 ffmpeg（睡 30 秒）是唯一能穩定卡住子行程的方法；真 ffmpeg 對小片段
@@ -16,7 +18,7 @@ fn replay() -> PathBuf {
     Path::new(camctl())
         .parent()
         .expect("target/debug")
-        .join("replay")
+        .join(format!("replay{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn fixture() -> PathBuf {

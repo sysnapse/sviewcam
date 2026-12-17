@@ -24,7 +24,7 @@ fn bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
         if ancestor.file_name().is_some_and(|n| n == "target") {
-            let candidate = ancestor.join("debug").join(name);
+            let candidate = ancestor.join("debug").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return candidate;
             }
@@ -33,11 +33,11 @@ fn bin(name: &str) -> PathBuf {
     }
     let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/debug")
-        .join(name);
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if candidate.is_file() {
         return candidate;
     }
-    exe.parent().unwrap().join(name)
+    exe.parent().unwrap().join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn require_bin(name: &str) -> PathBuf {
@@ -259,6 +259,24 @@ fn write_real_fixture(path: &Path, source_h264: &Path) {
     file.write_all(b"\n").unwrap();
 }
 
+fn test_socket(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        dir.join("camd.sock")
+    }
+    #[cfg(windows)]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        dir.hash(&mut h);
+        PathBuf::from(format!(
+            r"\\.\pipe\sviewcam-test-{}-{:016x}",
+            std::process::id(),
+            h.finish()
+        ))
+    }
+}
+
 struct Daemon {
     child: Child,
     socket: PathBuf,
@@ -266,7 +284,7 @@ struct Daemon {
 
 impl Daemon {
     fn start(data_dir: &Path, run_dir: &Path) -> Daemon {
-        let socket = run_dir.join("camd.sock");
+        let socket = test_socket(run_dir);
         let log = run_dir.join("camd.stderr");
         let stderr = std::fs::File::create(&log).unwrap();
         let child = Command::new(require_bin("camd"))
@@ -284,7 +302,12 @@ impl Daemon {
             .expect("spawn camd");
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
+            #[cfg(unix)]
             if socket.exists() {
+                return Daemon { child, socket };
+            }
+            #[cfg(windows)]
+            if camipc::Client::connect(&socket).is_ok() {
                 return Daemon { child, socket };
             }
             std::thread::sleep(Duration::from_millis(50));

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k37：camui headless `--set-retain`（AC①）。
 //!
 //! 不要求 timeline 非空；合法 5/15 更新 camd 設定，非法值在 camui 擋下不送 IPC。

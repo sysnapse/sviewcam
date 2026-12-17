@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! AC③：第二個 camd 必須非零 exit 並說清楚「已在執行（pid N）」；被 `kill -9`
 //! 留下的 stale 鎖要能接手。
 //!

@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! `camctl autostart` 的 AC① 契約：
 //! - dry-run 三個平台都輸出正確的目標路徑與命令，且不建立任何目錄或檔案；
 //! - `--install` 在非對應平台 rc=2；
