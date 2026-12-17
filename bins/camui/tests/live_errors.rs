@@ -27,10 +27,12 @@ fn wait_for_live_ok(socket: &Path, out_dir: &Path) {
             run_camui_headless(socket, out_dir, ["--live-ms", "100"]);
         if code == 0 {
             let value: Value = serde_json::from_str(&stdout).expect("headless JSON");
+            common::assert_headless_config_null(&value);
             assert_eq!(value["live"]["count"], 1, "{value}");
             return;
         }
         if let Ok(value) = serde_json::from_str::<Value>(&stdout) {
+            common::assert_headless_config_null(&value);
             if value["error"]["code"] == "NO_FRAME" && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(80));
                 continue;
@@ -56,6 +58,7 @@ fn no_frame_no_idr_yet_and_bad_params() {
     let (code, stdout, stderr) = run_camui_headless(&socket, &out_dir, ["--live-ms", "600"]);
     assert_eq!(code, 2, "NO_FRAME 應 rc=2；stderr={stderr}");
     let value: Value = serde_json::from_str(&stdout).expect("headless JSON");
+    common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], false, "{value}");
     assert_eq!(value["error"]["code"], "NO_FRAME", "{value}");
     assert_eq!(value["error"]["data"]["reason"], "no_idr_yet", "{value}");
@@ -121,6 +124,7 @@ fn live_stale_after_stream_stops() {
     let (code, stdout, stderr) = run_camui_headless(&socket, &out_dir, ["--live-ms", "500"]);
     assert_eq!(code, 2, "LIVE_STALE 應 rc=2；stderr={stderr}\nstdout={stdout}");
     let value: Value = serde_json::from_str(&stdout).expect("headless JSON");
+    common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], false, "{value}");
     assert_eq!(value["error"]["code"], "LIVE_STALE", "{value}");
     let data_obj = &value["error"]["data"];
@@ -156,6 +160,7 @@ fn internal_error_when_ffmpeg_missing() {
     let (code, stdout, stderr) = run_camui_headless(&socket, &out_dir, ["--live-ms", "500"]);
     assert_eq!(code, 2, "INTERNAL 應 rc=2；stderr={stderr}\nstdout={stdout}");
     let value: Value = serde_json::from_str(&stdout).expect("headless JSON");
+    common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], false, "{value}");
     assert_eq!(value["error"]["code"], "INTERNAL", "{value}");
     assert!(

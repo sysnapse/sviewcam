@@ -106,6 +106,8 @@ pub trait Backend: Send {
     fn cancel(&mut self) -> Result<Value, CamuiError>;
     /// 即時預覽：請 camd 把最新 GOP 解成一張 JPEG 寫到 `output`（絕對路徑）。
     fn live_frame(&mut self, output: &Path) -> Result<Value, CamuiError>;
+    /// k37：設定執行期保留窗（camd 只接受 5 或 15 分鐘）。
+    fn set_config(&mut self, retain_minutes: u64) -> Result<Value, CamuiError>;
 }
 
 /// 走既有 `camipc::Client` 的正式後端；每次操作開一條連線（UI 背景執行緒各自持有）。
@@ -215,5 +217,9 @@ impl Backend for IpcBackend {
             .to_str()
             .ok_or_else(|| CamuiError::Usage("輸出路徑不是有效 UTF-8".into()))?;
         self.call("live_frame", json!({"output": output}))
+    }
+
+    fn set_config(&mut self, retain_minutes: u64) -> Result<Value, CamuiError> {
+        self.call("set_config", json!({"retain_minutes": retain_minutes}))
     }
 }

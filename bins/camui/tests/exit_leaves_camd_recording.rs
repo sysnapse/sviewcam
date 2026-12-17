@@ -35,6 +35,7 @@ fn camui_headless_exit_leaves_camd_recording_and_segments_playable() {
     );
     assert_eq!(code, 0, "camui headless 應成功；stderr={stderr}");
     let value: serde_json::Value = serde_json::from_str(&stdout).expect("headless JSON");
+    common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], true);
     assert_eq!(value["snapshot"]["width"], 320);
     assert_eq!(value["snapshot"]["height"], 240);

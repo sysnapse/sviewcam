@@ -412,19 +412,20 @@ camd: 相機連線失敗 #1：io: Connection refused (os error 111)；退避 100
 - `CAMD_ACC_FFPROBE` 優先序只是測試端環境變數解析（`ffprobe_bin_with` 單元測試釘住），
   不改產品程式；`CAMD_ACC_FFMPEG` 指向靜態套件時仍取同目錄 `ffprobe` 作為 fallback。
 
-## camui 桌面前端（M4 切片 1＋切片 2 即時預覽）
+## camui 桌面前端（M4 切片 1＋切片 2 即時預覽＋切片 3 設定頁）
 
 `camui` 是 egui 桌面視窗：連到 `camd`（走 `camipc` 的 Unix socket 行協議），
 顯示狀態與 `list_segments` 時間軸、拖曳選點後用 `snapshot` 取 JPEG 並顯示、按鈕截圖／
 從選點範圍（預設 ±5 秒）匯出（吃 `export` 的進度事件、可取消），以及切片 2 的**即時預覽**
-（按鈕開關，背景序列輪詢 `live_frame`，一次只有一個請求在途，約 250 ms 一幀）。沒有相機時
-只要 camd 有已落盤段仍可回看。
+（按鈕開關，背景序列輪詢 `live_frame`，一次只有一個請求在途，約 250 ms 一幀），與切片 3 的
+**設定頁**（顯示目前保留窗，切換 5／15 分鐘後按「套用」由背景執行緒送 `set_config`，不阻塞 UI）。
+沒有相機時只要 camd 有已落盤段仍可回看。
 
 ```
 camui [--socket <PATH>] [--output-dir <DIR>]
 camui --headless [--socket <PATH>] [--output-dir <DIR>]
       [--at-ms <MS>] [--export [--from-ms <MS> --to-ms <MS>] [--output <PATH>] [--force]]
-      [--live-ms <MS>]
+      [--live-ms <MS>] [--set-retain <MIN>]
 ```
 
 - `--socket` 省略時與 `camctl` 同一解析順序（`$SVCAM_SOCKET` → `$XDG_RUNTIME_DIR/sviewcam/camd.sock`
@@ -446,6 +447,12 @@ camui --headless [--socket <PATH>] [--output-dir <DIR>]
   其他錯誤顯示結構化 `{code, message, data}` 並停止輪詢，不影響 camd 錄影。
   若 camd 版本不支援即時預覽而回 `UNKNOWN_METHOD`，camui 以結構化錯誤顯示並停止即時預覽
   （其他既有功能照常；headless 遇 `UNKNOWN_METHOD` 為 `ok:false`、rc=2）。
+- **設定頁**：顯示目前保留窗（`retain_minutes`、`source`、`persisted`）；5／15 單選＋「套用」
+  按鈕。套用在背景執行緒執行（`WorkerMsg::ConfigApplied`，舊 generation 回應丟棄），UI 不阻塞、
+  套用中按鈕停用並顯示 spinner；成功後目前值更新，結果字串顯示「已套用」。錯誤以結構化訊息顯示：
+  `BUSY`／`BAD_PARAMS`／`INTERNAL` 顯示 `camd 錯誤 <code>：<message>（<data>）`；若 camd 版本
+  不支援設定而回 `UNKNOWN_METHOD`，顯示「camd 版本不支援設定（UNKNOWN_METHOD）」。
+  錯誤不 panic、不改既有錄影。設定頁只接受 5 或 15，非法值在 camui 端即為 `Usage` 錯誤，不送 IPC。
 
 ### `camui --headless`（CI／退出測試入口，與 GUI 共用同一個 `CamuiController`）
 
@@ -461,6 +468,7 @@ headless 只跑一次 controller 路徑，stdout 固定輸出以下 JSON（單�
 | `export` | `export` 的 `ExportReport` 物件，或 `null` |
 | `export_progress` | 收到的 progress 事件陣列（可能為空） |
 | `live` | 未給 `--live-ms` 時為 `null`；否則 `{duration_ms, count, median_interval_ms, max_age_ms, frames, error}`（見下） |
+| `config` | 未給 `--set-retain` 時為 `null`；否則成功時為 camd 的 `config` 物件（`retain_minutes`／`retain_window_ms`／`source`／`cli_override`／`config_file`／`persisted`），失敗時為 `null`（錯誤在 `error`） |
 | `error` | `{code, message, data?}` 或 `null`（`code` 沿用 camipc 錯誤碼，如 `BAD_PARAMS`／`CANCELLED`／`BUSY`／`NO_FRAME`／`LIVE_STALE`） |
 
 `timeline.last_ms` 是最後一段的 `t_end_ms`，也是 **exclusive 右端**（camd snapshot 要求
@@ -478,6 +486,58 @@ elapsed_ms, sha256}`，其中 `wall_ms` 是相對開始輪詢的 host 單調毫�
 controller 往返＋JPEG 解碼耗時、`sha256` 是解碼後 RGBA 的雜湊。`live.median_interval_ms`
 是相鄰 `wall_ms` 差的中位數（下中位整數）。任一幀發生錯誤即停止並回 `ok:false`、rc=2，
 `live.error` 與頂層 `error` 都是結構化錯誤；`live.count` 只算成功幀。
+
+`--set-retain <MIN>`：不要求 timeline 非空（沒有 segment 也可設定），只接受 5 或 15。成功回
+`ok:true`、頂層 `config` 填 camd 回傳的 `config` 物件、`status.config` 同步為新值；非法值（例如 7）
+或 camd 回錯誤時 `ok:false`、rc=2、`config:null`，錯誤在 `error`（camui 端非法值不送 IPC）；
+舊 camd 回 `UNKNOWN_METHOD` 亦同。成功時 camd 依下方 `set_config` 契約寫入設定檔。
+`--set-retain` 與 `--live-ms` 同時給時，**`--set-retain` 優先**：只跑設定流程，`live` 不執行、
+固定維持 `null`。`--set-retain` 流程第一步 `status` 就失敗時，`config` 為 `null`、錯誤在 `error`。
+
+### 執行期保留窗 IPC：`set_config` 與持久化（切片 3，加法兼容；`proto_version` 仍為 1）
+
+- 請求：`{"method":"set_config","params":{"retain_minutes":5|15}}`。**params 只接受這唯一一個鍵**：
+  必須是物件且只含 `retain_minutes`；任何其他鍵（例如 `x`、`other`、空字串鍵）一律回
+  `BAD_PARAMS`，形狀檢查在任何狀態／檔案變更之前完成。值只接受整數 5 或 15；缺欄位、字串、
+  其他數字（例如 4／6／7／14／16）一律回 `BAD_PARAMS`，且**不改值、不寫檔**。
+- 成功回應：`{"config":{...}}`，物件欄位與 `status.config` 相同。`PROTO_VERSION` 維持 1；
+  舊 camd 對未知方法回 `UNKNOWN_METHOD`，camui 顯示「camd 版本不支援設定」。
+- 錯誤：`BAD_PARAMS`（參數非法）；`BUSY`（`export`／`snapshot` 長任務正在進行，先不搶 trim／
+  不刪段）；`INTERNAL`（設定檔寫入失敗，或寫檔成功但 ring 更新／trim 失敗）。`set_config` 是短同步
+  請求、不佔 `tasks` 長任務鎖，可與 `live_frame` 並行（live 只讀記憶體 GOP cache）；不使用
+  `CANCELLED`。
+- `status.config`（新增頂層鍵；既有欄位不變）：`{retain_minutes, retain_window_ms, source,
+  cli_override, config_file, persisted}`。
+  - `source`：`default`（預設 5）／`persisted`（讀自設定檔）／`cli`（本次啟動有顯式
+    `--retain-minutes`）／`runtime`（本次執行期由 `set_config` 設定）。
+  - `cli_override`：本次啟動是否有顯式 `--retain-minutes`。
+  - `config_file`：實際使用的設定檔路徑；無法解析（無 `HOME`／`XDG_CONFIG_HOME` 等）時 `null`。
+  - `persisted`：**設定檔路徑可解析即為 `true`**（即使檔案尚未建立或內容無效，之後仍可由
+    `set_config` 寫入）；無法解析時 `false`，此時 `set_config` 仍可在執行期生效但不寫檔。無
+    `HOME`／`XDG_CONFIG_HOME` 只印警告、不擋啟動。
+- 保留窗行為（沿用「只多留不早刪」）：`RingWriter` 只新增 `set_retention_window_ms`，不改
+  `handle_nal`／切段條件／`close_segment`／`trim` 判斷式。15→5 在 `set_config` 內立即 trim 到
+  5 分鐘窗（`latest_end - oldest_start > window + segment_ms` 才刪，索引列與磁碟檔一起移除）；
+  5→15 只更新視窗、不刪段，之後新進段保留到 15 分鐘。**提高保留窗不會恢復已刪段**。
+  trim 途中若某段刪除失敗（例如檔案被權限阻擋或替換成目錄），`set_retention_window_ms` 還原
+  window 並回 `INTERNAL`；但**失敗前已刪掉的段不會回滾**（索引列與磁碟檔維持已刪狀態），屬
+  部分完成，不假裝原子。
+- 持久化（預設開啟）：Unix `<config>/sviewcam/config.json`（`XDG_CONFIG_HOME` 或
+  `HOME/.config`）；Windows `%APPDATA%\sviewcam\config.json`；可用 `camd --config-file <PATH>`
+  覆寫。內容 `{"version":1,"retain_minutes":5|15}`。啟動優先序：**CLI `--retain-minutes` 顯式
+  > 合法持久化值 > 預設 5**；CLI 顯式不改寫設定檔；執行期 `set_config` 照樣寫檔（即使
+  `cli_override=true`），下次不帶 CLI 時沿用，若下次仍帶 CLI 則 CLI 仍優先。
+- 寫入順序與原子性：先建父目錄、寫同目錄 tmp（`.{filename}.{pid}.{seq}.tmp`）、`sync_all`、
+  `rename` 覆蓋目標（Unix 再盡力 fsync 父目錄）；成功後才更新記憶體與 ring。寫檔失敗回
+  `INTERNAL`，訊息「寫入設定檔失敗，保留窗未變更：…」，記憶體值與既有段都不變、tmp 清除；
+  寫檔成功但 ring setter／trim 失敗回 `INTERNAL`，訊息「更新保留窗失敗：…（設定檔已更新、
+  本次執行期值未生效）」，不偷偷回成功。
+- 壞檔回退：缺檔＝無持久化值；壞 JSON／非物件／`version` 缺或不是 1／`retain_minutes` 缺或不是
+  5 或 15 → stderr 一則 `警告：設定檔 <path> 無效（…）；忽略並回退，不刪除檔案`，照優先序回退
+  （預設 5），不 crash、不刪檔；未知欄位忽略。`--config-file` 指向無法建立的路徑時啟動仍成功，
+  `persisted` 依「路徑可解析」判定。
+- 實作位置：`bins/camd/src/config.rs`、`bins/camd/src/lib.rs`、`crates/camipc/src/{proto,paths,lib}.rs`、
+  `crates/camcore/src/ring.rs`、`bins/camui/src/{backend,controller,main,ui}.rs`。
 
 ### `camd` 即時預覽 IPC：`live_frame`（切片 2，加法兼容；`proto_version` 仍為 1）
 
@@ -519,10 +579,15 @@ controller 往返＋JPEG 解碼耗時、`sha256` 是解碼後 RGBA 的雜湊。`
 - 即時預覽的 GUI 實窗（按鈕、texture 上傳、螢幕繪製、實際拖曳與即時畫面手感）在
   devbox／CI 無顯示器環境**未驗**：AC①／②／③ 量的是 controller／headless 路徑與真 camd 的
   `live_frame`；GUI 與 headless 共用同一個 `CamuiController` 的 `live_frame_to`。
-- 設定頁（保留分鐘數執行期修改）是切片 3（k37），本切片不做。
+- 設定頁 GUI 實窗（5／15 單選、套用按鈕、背景 worker 回應的視覺呈現與點擊）在無顯示器環境
+  **未驗**；已驗的是 controller 假 backend 單元測試（非法 7 不送 IPC、成功回 config、`BUSY`／
+  `BAD_PARAMS`／`INTERNAL`／`UNKNOWN_METHOD` 錯誤文字）與 headless `--set-retain` 對真 camd。
+- Windows／macOS 的設定頁、設定檔路徑與原子寫入未驗（Unix 路徑與 fsync 已驗）；Windows 仍用
+  `%APPDATA%` 設計但未實機跑。
 - Windows／macOS 的即時預覽未驗；`live_frame` cache 只支援 H.264 路徑（`-f h264`），
   其他 codec 不在本切片。
-- 截圖／匯出檔案選擇與進度細節以現有 IPC 參數為限；本切片新增的 camd 方法只有 `live_frame`。
+- 截圖／匯出檔案選擇與進度細節以現有 IPC 參數為限；切片 2 新增 `live_frame`，切片 3 新增
+  `set_config` 與 `status.config`（皆為加法兼容，既有方法語義不變）。
 
 ## 權杖紀律
 

@@ -25,6 +25,7 @@ fn live_preview_updates_within_two_seconds_for_ten_seconds() {
     let (code, stdout, stderr) = run_camui_headless(&socket, &out_dir, ["--live-ms", "10000"]);
     assert_eq!(code, 0, "headless live 應成功；stderr={stderr}\nstdout={stdout}");
     let value: Value = serde_json::from_str(&stdout).expect("headless stdout 應為 JSON");
+    common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], true, "ok 應為 true：{value}");
     assert!(value.get("snapshot").is_some(), "既有欄位 snapshot 應保留");
     assert_eq!(value["snapshot"], Value::Null);

@@ -17,6 +17,7 @@ fn run_snapshot(socket: &Path, out_dir: &Path, args: &[&str]) -> Value {
     let (code, stdout, stderr) = run_camui_headless(socket, out_dir, args);
     assert_eq!(code, 0, "headless 應 rc=0；args={args:?} stderr={stderr} stdout={stdout}");
     let value: Value = serde_json::from_str(&stdout).expect("headless stdout 應為 JSON");
+    common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], true, "headless 應 ok=true：{value}");
     assert!(value["error"].is_null(), "不應有 error：{}", value["error"]);
     value

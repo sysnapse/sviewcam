@@ -50,6 +50,33 @@ pub fn unix_data_dir_with(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBu
     Ok(unix_data_home_with(get)?.join("sviewcam"))
 }
 
+/// Unix 設定檔路徑：`<config>/sviewcam/config.json`（k37 持久化保留窗）。
+pub fn unix_config_file_path_with(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
+    Ok(unix_config_home_with(get)?.join("sviewcam").join("config.json"))
+}
+
+/// Windows 設定檔路徑：`%APPDATA%\sviewcam\config.json`。
+pub fn windows_config_file_path_with(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<PathBuf, String> {
+    match get("APPDATA") {
+        Some(appdata) => Ok(PathBuf::from(format!("{appdata}\\sviewcam\\config.json"))),
+        None => Err("無法決定設定檔路徑：APPDATA 未設定".to_string()),
+    }
+}
+
+/// 目前平台預設設定檔路徑。
+pub fn current_config_file_path() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        windows_config_file_path_with(&env_get)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_config_file_path_with(&env_get)
+    }
+}
+
 /// Windows 權杖檔路徑：`%APPDATA%\sviewcam\token`。
 pub fn windows_token_path_with(get: &dyn Fn(&str) -> Option<String>) -> Result<PathBuf, String> {
     match get("APPDATA") {
@@ -128,6 +155,14 @@ mod tests {
             unix_data_dir_with(&only_home).unwrap(),
             PathBuf::from("/home/u/.local/share/sviewcam")
         );
+        assert_eq!(
+            unix_config_file_path_with(&both).unwrap(),
+            PathBuf::from("/x/cfg/sviewcam/config.json")
+        );
+        assert_eq!(
+            unix_config_file_path_with(&only_home).unwrap(),
+            PathBuf::from("/home/u/.config/sviewcam/config.json")
+        );
     }
 
     #[test]
@@ -148,6 +183,10 @@ mod tests {
         assert_eq!(
             windows_token_path_with(&env).unwrap(),
             PathBuf::from(r"C:\Users\alice\AppData\Roaming\sviewcam\token")
+        );
+        assert_eq!(
+            windows_config_file_path_with(&env).unwrap(),
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming\sviewcam\config.json")
         );
         assert_eq!(
             windows_data_dir_with(&env).unwrap(),

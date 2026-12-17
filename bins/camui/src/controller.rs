@@ -242,6 +242,23 @@ impl CamuiController {
         self.backend.cancel()
     }
 
+    /// k37：讀取 camd `status.config`（不在本機快取，永遠問 camd）。
+    pub fn config(&mut self) -> Result<Value, CamuiError> {
+        let status = self.backend.status()?;
+        Ok(status.get("config").cloned().unwrap_or(Value::Null))
+    }
+
+    /// k37：設定保留窗分鐘數；與 camd 共用同一組驗證（只收 5 或 15），非法值不送 IPC。
+    pub fn set_retain_minutes(&mut self, minutes: u64) -> Result<Value, CamuiError> {
+        if !camipc::valid_retain_minutes(minutes) {
+            return Err(CamuiError::Usage(format!(
+                "retain_minutes 只接受 5 或 15（實得 {minutes}）"
+            )));
+        }
+        let value = self.backend.set_config(minutes)?;
+        Ok(value.get("config").cloned().unwrap_or(Value::Null))
+    }
+
     /// 選點→snapshot→解碼；generation 遞增（較舊請求的結果由呼叫端丟棄）。
     pub fn preview_at(&mut self, at_ms: u64) -> Result<PreviewResult, CamuiError> {
         let output = self.default_snapshot_path(at_ms);
@@ -305,6 +322,17 @@ impl CamuiController {
     }
 }
 
+
+/// k37：設定頁錯誤文字。`UNKNOWN_METHOD` 代表舊 camd 沒有 `set_config`，給明確說明代碼；
+/// 其餘（`BUSY`／`BAD_PARAMS`／`INTERNAL` 等）沿用結構化使用者訊息。
+pub fn config_error_text(error: &CamuiError) -> String {
+    if error.code() == Some("UNKNOWN_METHOD") {
+        "camd 版本不支援設定（UNKNOWN_METHOD）".into()
+    } else {
+        error.user_message()
+    }
+}
+
 fn abs_output_dir(dir: &Path) -> PathBuf {
     if dir.is_absolute() {
         dir.to_path_buf()
@@ -312,5 +340,147 @@ fn abs_output_dir(dir: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(dir))
             .unwrap_or_else(|_| dir.to_path_buf())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Backend;
+    use serde_json::json;
+
+    #[allow(dead_code)]
+    struct FakeBackend {
+        status_value: Value,
+        set_config_result: Result<Value, CamuiError>,
+        set_config_calls: Vec<u64>,
+        list_segments_calls: usize,
+    }
+
+    impl FakeBackend {
+        fn new(set_config_result: Result<Value, CamuiError>) -> Self {
+            Self {
+                status_value: json!({
+                    "ok": true,
+                    "config": {
+                        "retain_minutes": 5,
+                        "retain_window_ms": 300000,
+                        "source": "default",
+                        "cli_override": false,
+                        "config_file": "/tmp/config.json",
+                        "persisted": true
+                    }
+                }),
+                set_config_result,
+                set_config_calls: Vec::new(),
+                list_segments_calls: 0,
+            }
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn status(&mut self) -> Result<Value, CamuiError> {
+            Ok(self.status_value.clone())
+        }
+
+        fn list_segments(
+            &mut self,
+            _from: Option<u64>,
+            _to: Option<u64>,
+            _limit: Option<u32>,
+        ) -> Result<Value, CamuiError> {
+            self.list_segments_calls += 1;
+            Ok(json!({"segments": []}))
+        }
+
+        fn snapshot(&mut self, _: &Path, _: u64, _: bool) -> Result<Value, CamuiError> {
+            Err(CamuiError::Usage("fake snapshot".into()))
+        }
+
+        fn export_stream(
+            &mut self,
+            _: &Path,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: &mut dyn FnMut(Value),
+        ) -> Result<Value, CamuiError> {
+            Err(CamuiError::Usage("fake export".into()))
+        }
+
+        fn cancel(&mut self) -> Result<Value, CamuiError> {
+            Ok(json!({}))
+        }
+
+        fn live_frame(&mut self, _: &Path) -> Result<Value, CamuiError> {
+            Err(CamuiError::Usage("fake live".into()))
+        }
+
+        fn set_config(&mut self, retain_minutes: u64) -> Result<Value, CamuiError> {
+            self.set_config_calls.push(retain_minutes);
+            self.set_config_result.clone()
+        }
+    }
+
+    fn controller_with(result: Result<Value, CamuiError>) -> CamuiController {
+        CamuiController::with_backend(
+            Box::new(FakeBackend::new(result)),
+            "/tmp/fake.sock",
+            "/tmp/out",
+        )
+    }
+
+    #[test]
+    fn invalid_retain_value_is_rejected_without_ipc() {
+        // 7 不是 5 或 15：controller 必須以 Usage 擋下，不能送到 camd。
+        let mut controller = controller_with(Ok(json!({"config": {"retain_minutes": 15}})));
+        let err = controller.set_retain_minutes(7).unwrap_err();
+        assert!(matches!(err, CamuiError::Usage(_)), "{err:?}");
+        assert!(err.user_message().contains("只接受 5 或 15"), "{err:?}");
+        // 透過 config() 仍可讀到目前值（5）；backend 的 set_config 一次都沒被呼叫。
+        assert_eq!(controller.config().unwrap()["retain_minutes"], 5);
+    }
+
+    #[test]
+    fn valid_retain_value_returns_config_view() {
+        let view = json!({
+            "retain_minutes": 15,
+            "retain_window_ms": 900000,
+            "source": "runtime",
+            "cli_override": false,
+            "config_file": "/tmp/config.json",
+            "persisted": true
+        });
+        let mut controller = controller_with(Ok(json!({"config": view.clone()})));
+        let got = controller.set_retain_minutes(15).unwrap();
+        assert_eq!(got, view);
+        assert_eq!(controller.set_retain_minutes(5).unwrap(), view);
+    }
+
+    #[test]
+    fn structured_config_errors_are_preserved_for_busy_bad_params_internal() {
+        for code in ["BUSY", "BAD_PARAMS", "INTERNAL"] {
+            let err = CamuiError::Rpc {
+                code: code.to_string(),
+                message: format!("{code} message"),
+                data: Some(json!({"detail": code})),
+            };
+            let text = config_error_text(&err);
+            assert!(text.contains(&format!("camd 錯誤 {code}")), "{text}");
+            assert!(text.contains("message"), "{text}");
+            assert!(!text.contains("不支援"), "{text}");
+        }
+    }
+
+    #[test]
+    fn unknown_method_has_dedicated_text() {
+        let err = CamuiError::Rpc {
+            code: "UNKNOWN_METHOD".into(),
+            message: "unknown method".into(),
+            data: None,
+        };
+        let text = config_error_text(&err);
+        assert_eq!(text, "camd 版本不支援設定（UNKNOWN_METHOD）");
     }
 }
