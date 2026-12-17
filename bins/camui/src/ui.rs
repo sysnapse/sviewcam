@@ -15,7 +15,7 @@ use std::time::Duration;
 use eframe::egui;
 use serde_json::Value;
 
-use crate::controller::{CamuiController, PreviewResult};
+use crate::controller::{config_error_text, CamuiController, PreviewResult};
 use crate::timeline::Timeline;
 
 pub struct UiArgs {
@@ -47,6 +47,8 @@ enum WorkerMsg {
     ExportProgress(Value),
     ExportDone(Result<Value, String>),
     CancelIssued(Result<Value, String>),
+    /// k37：設定頁套用保留窗的結果（value 是 camd 的 `config` 物件）。
+    ConfigApplied { gen: u64, result: Result<Value, String> },
     Error(String),
     LiveFrame {
         gen: u64,
@@ -99,6 +101,13 @@ pub struct CamuiApp {
     live_texture: Option<egui::TextureHandle>,
     live_info: Option<LiveUiInfo>,
     live_state: LiveUiState,
+    /// k37 設定頁：5/15 單選、目前值、套用中與結果／錯誤。
+    config_selected: u64,
+    config_current: Option<Value>,
+    config_busy: bool,
+    config_gen: u64,
+    config_message: Option<String>,
+    config_error: Option<String>,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 }
@@ -157,6 +166,12 @@ impl CamuiApp {
             live_texture: None,
             live_info: None,
             live_state: LiveUiState::Idle,
+            config_selected: 5,
+            config_current: None,
+            config_busy: false,
+            config_gen: 0,
+            config_message: None,
+            config_error: None,
             rx,
             tx,
         }
@@ -369,6 +384,29 @@ impl CamuiApp {
         });
     }
 
+    /// k37：背景套用保留窗，UI 不阻塞；舊回應由 generation 丟棄。
+    fn request_config(&mut self, ctx: &egui::Context) {
+        if self.config_busy {
+            return;
+        }
+        let minutes = self.config_selected;
+        self.config_gen = self.config_gen.wrapping_add(1);
+        let gen = self.config_gen;
+        self.config_busy = true;
+        self.config_message = None;
+        self.config_error = None;
+        let mut c = CamuiController::new(self.socket.clone(), self.output_dir.clone());
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        thread::spawn(move || {
+            let res = c
+                .set_retain_minutes(minutes)
+                .map_err(|e| config_error_text(&e));
+            let _ = tx.send(WorkerMsg::ConfigApplied { gen, result: res });
+            ctx2.request_repaint();
+        });
+    }
+
     fn request_cancel(&mut self, ctx: &egui::Context) {
         let mut c = CamuiController::new(self.socket.clone(), self.output_dir.clone());
         let tx = self.tx.clone();
@@ -384,6 +422,12 @@ impl CamuiApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 WorkerMsg::Loaded { status, timeline } => {
+                    if let Some(config) = status.get("config").filter(|v| v.is_object()) {
+                        self.config_current = Some(config.clone());
+                        if let Some(minutes) = config["retain_minutes"].as_u64() {
+                            self.config_selected = minutes;
+                        }
+                    }
                     self.status = Some(status);
                     self.timeline = timeline;
                     if !self.timeline.is_empty() {
@@ -439,6 +483,32 @@ impl CamuiApp {
                 WorkerMsg::CancelIssued(result) => {
                     if let Err(e) = result {
                         self.export_error = Some(format!("取消請求失敗：{e}"));
+                    }
+                }
+                WorkerMsg::ConfigApplied { gen, result } => {
+                    if gen != self.config_gen {
+                        continue;
+                    }
+                    self.config_busy = false;
+                    match result {
+                        Ok(config) => {
+                            if let Some(minutes) = config["retain_minutes"].as_u64() {
+                                self.config_selected = minutes;
+                            }
+                            if let Some(status) = self.status.as_mut() {
+                                status["config"] = config.clone();
+                            }
+                            self.config_current = Some(config);
+                            self.config_error = None;
+                            self.config_message = Some(format!(
+                                "已套用：保留窗 {} 分鐘",
+                                self.config_selected
+                            ));
+                        }
+                        Err(text) => {
+                            self.config_message = None;
+                            self.config_error = Some(text);
+                        }
                     }
                 }
                 WorkerMsg::Error(e) => {
@@ -715,6 +785,43 @@ impl eframe::App for CamuiApp {
                 egui::CollapsingHeader::new("匯出結果").default_open(true).show(ui, |ui| {
                     self.show_export_result(ui, report);
                 });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("設定：保留窗");
+                match &self.config_current {
+                    Some(config) => {
+                        ui.label(format!(
+                            "目前 {} 分鐘（{}，persisted={}）",
+                            config["retain_minutes"].as_u64().unwrap_or(0),
+                            config["source"].as_str().unwrap_or("?"),
+                            config["persisted"].as_bool().unwrap_or(false)
+                        ));
+                    }
+                    None => {
+                        ui.label("目前值未知（camd 未提供 config）");
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("改為");
+                ui.radio_value(&mut self.config_selected, 5, "5 分鐘");
+                ui.radio_value(&mut self.config_selected, 15, "15 分鐘");
+                if ui
+                    .add_enabled(!self.config_busy, egui::Button::new("套用"))
+                    .clicked()
+                {
+                    self.request_config(&ctx);
+                }
+                if self.config_busy {
+                    ui.spinner();
+                }
+            });
+            if let Some(msg) = &self.config_message {
+                ui.label(msg);
+            }
+            if let Some(err) = &self.config_error {
+                ui.colored_label(egui::Color32::RED, err);
             }
         });
     }

@@ -20,6 +20,16 @@ pub const PROTO_VERSION: u32 = 1;
 /// 單行上限（bytes，不含換行）。超過回 [`ErrorCode::LineTooLong`] 並關閉該連線。
 pub const MAX_LINE_BYTES: usize = 65_536;
 
+/// 保留窗分鐘數預設值（k37：`--retain-minutes` 未指定、也無持久化設定時使用）。
+pub const RETAIN_MINUTES_DEFAULT: u64 = 5;
+/// 保留窗分鐘數上限（k37：`set_config` 只接受 [`RETAIN_MINUTES_DEFAULT`] 或此值）。
+pub const RETAIN_MINUTES_MAX: u64 = 15;
+
+/// k37：`set_config` 與 camui 共用的單一驗證來源（只接受 5 或 15）。
+pub fn valid_retain_minutes(minutes: u64) -> bool {
+    minutes == RETAIN_MINUTES_DEFAULT || minutes == RETAIN_MINUTES_MAX
+}
+
 /// 結構化錯誤碼。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -135,6 +145,7 @@ pub enum Method {
     Subscribe,
     Cancel,
     LiveFrame,
+    SetConfig,
 }
 
 impl Method {
@@ -148,6 +159,7 @@ impl Method {
             "subscribe" => Some(Self::Subscribe),
             "cancel" => Some(Self::Cancel),
             "live_frame" => Some(Self::LiveFrame),
+            "set_config" => Some(Self::SetConfig),
             _ => None,
         }
     }
@@ -162,6 +174,7 @@ impl Method {
             Self::Subscribe => "subscribe",
             Self::Cancel => "cancel",
             Self::LiveFrame => "live_frame",
+            Self::SetConfig => "set_config",
         }
     }
 }
@@ -392,6 +405,21 @@ mod tests {
         assert_eq!(ErrorCode::LiveStale.as_str(), "LIVE_STALE");
         assert_eq!(serde_json::to_string(&ErrorCode::NoFrame).unwrap(), "\"NO_FRAME\"");
         assert_eq!(serde_json::to_string(&ErrorCode::LiveStale).unwrap(), "\"LIVE_STALE\"");
+    }
+
+    #[test]
+    fn set_config_method_is_known_and_retain_validation_is_shared() {
+        let line = r#"{"id":9,"proto_version":1,"method":"set_config"}"#;
+        let (resp, _) = dispatch(&Echo, line, &conn());
+        assert!(resp.error.is_none(), "set_config 應可 dispatch：{resp:?}");
+        assert_eq!(Method::parse("set_config"), Some(Method::SetConfig));
+        assert_eq!(Method::SetConfig.as_str(), "set_config");
+        for ok in [5, 15] {
+            assert!(valid_retain_minutes(ok), "{ok}");
+        }
+        for bad in [0, 1, 7, 10, 20, 60] {
+            assert!(!valid_retain_minutes(bad), "{bad}");
+        }
     }
 
     #[test]

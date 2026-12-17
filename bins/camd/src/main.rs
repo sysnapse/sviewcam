@@ -39,6 +39,10 @@ struct Args {
     #[arg(long)]
     retain_minutes: Option<u64>,
 
+    /// 設定檔路徑（預設 `<config>/sviewcam/config.json`；無 HOME/XDG 時不持久化）
+    #[arg(long)]
+    config_file: Option<PathBuf>,
+
     /// 寫進 MKV 的視訊寬
     #[arg(long, default_value_t = 2560)]
     width: u32,
@@ -82,6 +86,7 @@ fn main() -> ExitCode {
         width: args.width,
         height: args.height,
         ffmpeg: args.ffmpeg,
+        config_file: args.config_file,
     };
 
     match runtime.block_on(camd::run(options)) {

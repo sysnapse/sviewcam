@@ -52,6 +52,10 @@ struct Args {
     /// headless：跑即時預覽模式，持續指定毫秒（每 250 ms 取一幀，固定頂層鍵 live）
     #[arg(long)]
     live_ms: Option<u64>,
+
+    /// headless：設定執行期保留窗分鐘數（只接受 5 或 15；固定頂層鍵 config）
+    #[arg(long)]
+    set_retain: Option<u64>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -79,7 +83,7 @@ fn main() -> std::process::ExitCode {
 }
 
 /// headless 輸出固定 JSON 欄位（README 有表）：
-/// ok / socket / status / timeline / snapshot / export / export_progress / live / error
+/// ok / socket / status / timeline / snapshot / export / export_progress / live / config / error
 fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
     let mut c = CamuiController::new(socket, args.output_dir);
     let mut status: Value = Value::Null;
@@ -88,9 +92,12 @@ fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
     let mut export: Value = Value::Null;
     let mut progress: Vec<Value> = Vec::new();
     let mut live: Value = Value::Null;
+    let mut config: Value = Value::Null;
     let mut error: Option<Value> = None;
 
-    let result: Result<(), CamuiError> = if let Some(live_ms) = args.live_ms {
+    let result: Result<(), CamuiError> = if let Some(minutes) = args.set_retain {
+        run_set_retain_mode(&mut c, minutes, &mut status, &mut config)
+    } else if let Some(live_ms) = args.live_ms {
         run_live_mode(&mut c, live_ms, &mut status, &mut timeline_json, &mut live)
     } else {
         (|| {
@@ -161,6 +168,7 @@ fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
         "export": export,
         "export_progress": progress,
         "live": live,
+        "config": config,
         "error": error,
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
@@ -171,6 +179,20 @@ fn run_headless(socket: PathBuf, args: Args) -> std::process::ExitCode {
             std::process::ExitCode::from(2)
         }
     }
+}
+
+/// k37 設定模式：不要求 timeline 非空；成功回傳 ConfigView 並刷新 status。
+fn run_set_retain_mode(
+    c: &mut CamuiController,
+    minutes: u64,
+    status: &mut Value,
+    config: &mut Value,
+) -> Result<(), CamuiError> {
+    *status = c.status()?;
+    let view = c.set_retain_minutes(minutes)?;
+    *config = view;
+    *status = c.status()?;
+    Ok(())
 }
 
 /// 即時預覽模式：每 250 ms 經同一個 controller 取一幀並解碼，持續 `live_ms`。

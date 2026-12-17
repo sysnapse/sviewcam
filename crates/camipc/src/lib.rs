@@ -17,5 +17,6 @@ pub mod token;
 pub use client::Client;
 pub use path::resolve_socket;
 pub use proto::{
-    dispatch, Conn, ErrorCode, ErrorObj, Method, Response, RpcHandler, MAX_LINE_BYTES, PROTO_VERSION,
+    dispatch, valid_retain_minutes, Conn, ErrorCode, ErrorObj, Method, Response, RpcHandler,
+    MAX_LINE_BYTES, PROTO_VERSION, RETAIN_MINUTES_DEFAULT, RETAIN_MINUTES_MAX,
 };

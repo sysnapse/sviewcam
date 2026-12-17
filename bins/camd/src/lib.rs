@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::net::UnixListener;
 
+mod config;
 pub mod live;
 pub mod lock;
 mod stream;
@@ -51,6 +52,8 @@ pub struct Options {
     pub height: u32,
     /// export／snapshot 用的 ffmpeg（預設 PATH 上的 `ffmpeg`）。
     pub ffmpeg: PathBuf,
+    /// 設定檔路徑（`None`＝用平台預設 `<config>/sviewcam/config.json`；無 env 則不持久化）。
+    pub config_file: Option<PathBuf>,
 }
 
 /// SIGTERM／SIGINT 的收工旗標（信號處理器只寫這個，然後主迴圈收工）。
@@ -121,6 +124,8 @@ pub struct Shared {
     pub ffmpeg: PathBuf,
     /// k36 即時預覽：記憶體 GOP cache 與單一 live slot。
     pub live: live::LiveState,
+    /// k37 保留窗設定（`set_config` 與持久化狀態）。
+    pub config: Mutex<config::ConfigState>,
 }
 
 /// 相機狀態快照。
@@ -142,6 +147,7 @@ impl Shared {
         ring: RingWriter,
         timeline: timeline::TimelineClock,
         ffmpeg: PathBuf,
+        config: config::ConfigState,
     ) -> Self {
         Self {
             pid: std::process::id(),
@@ -160,6 +166,7 @@ impl Shared {
             tasks: tasks::Tasks::new(),
             ffmpeg,
             live: live::LiveState::new(),
+            config: Mutex::new(config),
         }
     }
 
@@ -193,6 +200,7 @@ impl RpcHandler for Daemon {
             Method::Subscribe => self.subscribe(params, conn),
             Method::Cancel => self.cancel_task(params),
             Method::LiveFrame => live::handle_live_frame(&self.shared, params, conn),
+            Method::SetConfig => config::set_config(&self.shared, params),
         }
     }
 
@@ -204,6 +212,15 @@ impl RpcHandler for Daemon {
 
 impl Daemon {
     fn status(&self) -> Result<Value, ErrorObj> {
+        // 先複製 config（釋放鎖）再依既有順序鎖 camera → ring，避免與 set_config 死鎖。
+        let config = {
+            let config = self
+                .shared
+                .config
+                .lock()
+                .map_err(|_| internal("設定狀態鎖損壞"))?;
+            config.view()
+        };
         let camera = self
             .shared
             .camera
@@ -239,6 +256,7 @@ impl Daemon {
                 "data_dir": self.shared.data_dir.to_string_lossy(),
             },
             "proto_version": camipc::PROTO_VERSION,
+            "config": config,
             "camera": {
                 "state": camera.state.as_str(),
                 "last_frame_uptime_ms": camera.last_frame_uptime_ms,
@@ -647,11 +665,23 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
         }
     };
 
-    let (cfg, warnings) =
-        RingConfig::new(opts.dir.clone()).with_retention_minutes(opts.retention_minutes);
+    let config_file = match opts.config_file.clone() {
+        Some(path) => Some(path),
+        None => match camipc::paths::current_config_file_path() {
+            Ok(path) => Some(path),
+            Err(e) => {
+                eprintln!("警告：{e}；本次設定的持久化停用");
+                None
+            }
+        },
+    };
+    let (config_state, warnings) =
+        config::ConfigState::load(opts.retention_minutes, config_file);
     for warning in &warnings {
         eprintln!("警告：{}", warning.message);
     }
+    let (cfg, _) = RingConfig::new(opts.dir.clone())
+        .with_retention_minutes(Some(config_state.retain_minutes));
     let cfg = RingConfig {
         width: opts.width,
         height: opts.height,
@@ -712,6 +742,7 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
         ring,
         timeline,
         opts.ffmpeg.clone(),
+        config_state,
     ));
     let handler: Arc<dyn RpcHandler> = Arc::new(Daemon {
         shared: Arc::clone(&shared),

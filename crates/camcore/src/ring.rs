@@ -100,6 +100,17 @@ impl RingWriter {
         &self.cfg
     }
 
+    /// k37：執行期更新保留窗（毫秒）並立刻依既有 `trim` 規則修剪；失敗時還原舊值。
+    pub fn set_retention_window_ms(&mut self, window_ms: u64) -> Result<()> {
+        let old = self.cfg.retention.window_ms;
+        self.cfg.retention.window_ms = window_ms.min(self.cfg.retention.max_window_ms);
+        if let Err(e) = self.trim() {
+            self.cfg.retention.window_ms = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// 取出最近一次寫入錯誤並清除（讀取即清，僅供 replay／舊測試使用；
     /// 控制端 `status` 改用 [`Self::peek_error`]，不要搶走別人要看的錯誤）。
     pub fn take_error(&mut self) -> Option<Error> {
