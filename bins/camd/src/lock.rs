@@ -93,6 +93,7 @@ fn try_create(path: &Path, pid: u32) -> std::io::Result<()> {
 ///
 /// 注意 `/proc/<pid>/comm` 最多保留 15 個字元（`TASK_COMM_LEN - 1`，較長的名稱會被截斷）；
 /// `camd` 只有 4 個字元不受影響。若讀不到 comm（行程剛消失的競態）則再確認目錄存在。
+#[cfg(not(windows))]
 fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -117,4 +118,30 @@ fn pid_alive(pid: u32) -> bool {
         Ok(comm) => comm.trim() == "camd",
         Err(_) => dir.is_dir(),
     }
+}
+
+/// Windows：用 `OpenProcess` + 0 逾時 `WaitForSingleObject` 判斷行程是否仍在跑。
+/// 打不開（行程不存在，或 pid 被其他權限更高的行程佔用）時視為 stale；鎖檔是同使用者
+/// 的 camd 自己寫的，正常情況不會遇到無權限開啟。
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use camipc::transport::win;
+    if pid == 0 {
+        return false;
+    }
+    let handle = unsafe {
+        win::OpenProcess(
+            win::SYNCHRONIZE | win::PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() || handle == win::INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let wait = unsafe { win::WaitForSingleObject(handle, 0) };
+    unsafe {
+        win::CloseHandle(handle);
+    }
+    wait == win::WAIT_TIMEOUT
 }

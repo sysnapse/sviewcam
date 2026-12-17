@@ -186,7 +186,7 @@ pub fn write_persisted(path: &Path, minutes: u64) -> Result<(), String> {
         let mut file = File::create(&tmp)?;
         file.write_all(body.as_bytes())?;
         file.sync_all()?;
-        fs::rename(&tmp, path)?;
+        replace_file(&tmp, path)?;
         #[cfg(unix)]
         {
             if let Ok(dir) = File::open(parent) {
@@ -200,6 +200,33 @@ pub fn write_persisted(path: &Path, minutes: u64) -> Result<(), String> {
         return Err(format!("寫入設定檔 {} 失敗：{e}", path.display()));
     }
     Ok(())
+}
+
+
+/// 把 tmp 原子換成目標檔。Unix 用 `rename`（覆蓋既有檔）；Windows 的 `rename` 不能
+/// 覆蓋既有 destination，改用 `MoveFileExW(REPLACE_EXISTING|WRITE_THROUGH)`。
+#[cfg(not(windows))]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    use camipc::transport::win;
+    let from = camipc::transport::wide_path(from);
+    let to = camipc::transport::wide_path(to);
+    let ok = unsafe {
+        win::MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            win::MOVEFILE_REPLACE_EXISTING | win::MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn bad_params(message: impl Into<String>) -> ErrorObj {

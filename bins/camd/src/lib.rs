@@ -21,8 +21,6 @@ use camipc::{Conn, ErrorCode, ErrorObj, Method, RpcHandler};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::net::UnixListener;
-
 mod config;
 pub mod live;
 pub mod lock;
@@ -59,8 +57,16 @@ pub struct Options {
 /// SIGTERM／SIGINT 的收工旗標（信號處理器只寫這個，然後主迴圈收工）。
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_shutdown_signal(_: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+/// Windows 主控台事件（Ctrl+C／Ctrl+Break／關閉視窗／登出）只設同一個收工旗標。
+#[cfg(windows)]
+unsafe extern "system" fn on_console_ctrl(_ctrl_type: u32) -> i32 {
+    SHUTDOWN.store(true, Ordering::SeqCst);
+    1
 }
 
 /// 啟動失敗：`code` 是 camd 的 exit code（1＝已在執行，2＝參數／環境／復原錯誤）。
@@ -635,6 +641,7 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
     let socket_path =
         camipc::resolve_socket(opts.socket.as_deref()).map_err(StartupError::config)?;
 
+    #[cfg(unix)]
     if let Some(parent) = socket_path.parent() {
         // 只有「這次自己新建」的目錄才設 0700。已存在的父目錄（例如 `--socket /tmp/camd.sock`
         // 的 `/tmp`）一個位元都不動：改它的權限會影響整台機器上所有使用者。
@@ -647,7 +654,11 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
         }
     }
 
+    // Unix 的鎖放 socket 同目錄；Windows 的 pipe 沒有目錄，鎖改放資料目錄。
+    #[cfg(unix)]
     let lock_path = socket_path.with_file_name(lock::LOCK_FILE_NAME);
+    #[cfg(windows)]
+    let lock_path = opts.dir.join(lock::LOCK_FILE_NAME);
     let _lock = match lock::acquire(&lock_path) {
         Ok(lock) => lock,
         Err(LockError::AlreadyRunning { pid, lock_path }) => {
@@ -706,6 +717,7 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
         report.index_rebuilt
     );
 
+    #[cfg(unix)]
     if socket_path.exists() {
         std::fs::remove_file(&socket_path).map_err(|e| {
             StartupError::config(format!(
@@ -714,8 +726,11 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
             ))
         })?;
     }
-    let listener = UnixListener::bind(&socket_path).map_err(|e| {
-        StartupError::config(format!("bind socket {} 失敗：{e}", socket_path.display()))
+    let listener = camipc::server::Listener::bind(&socket_path).map_err(|e| {
+        StartupError::config(format!(
+            "bind 控制 endpoint {} 失敗：{e}",
+            socket_path.display()
+        ))
     })?;
     set_private_socket(&socket_path)?;
     eprintln!(
@@ -792,6 +807,7 @@ pub async fn run(opts: Options) -> Result<(), StartupError> {
     if let Ok(mut timeline) = shared.timeline.lock() {
         timeline.flush();
     }
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&socket_path);
     eprintln!("camd 已收工");
     Ok(())
@@ -809,6 +825,14 @@ fn install_shutdown_handlers() -> Result<(), StartupError> {
             if libc::signal(libc::SIGINT, handler as libc::sighandler_t) == libc::SIG_ERR {
                 return Err(StartupError::config("註冊 SIGINT 失敗"));
             }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let handler = Some(on_console_ctrl as unsafe extern "system" fn(u32) -> i32);
+        let ok = unsafe { camipc::transport::win::SetConsoleCtrlHandler(handler, 1) };
+        if ok == 0 {
+            return Err(StartupError::config("註冊 Windows 主控台關機處理器失敗"));
         }
     }
     Ok(())
