@@ -76,7 +76,8 @@ cargo run -p replay -- --input fixtures/m1/ac1_six_min.jsonl \
 **需求**：`ffmpeg` 與 `ffprobe` 必須在 `PATH`，版本 ≥ 4.4（`camctl` 會先跑 `ffmpeg -version`，
 太舊或缺失會明確報錯，不會靜默退回別的二進位）。CI 一律用 ubuntu-latest 的系統 ffmpeg；
 arm64 devbox 可用 `fixtures/m2/fetch_ffmpeg.sh` 下載釘死版本的靜態檔到 `.tools/ffmpeg/`
-（URL 與 sha256 在腳本內，版本 7.0.2；`.tools/` 不進 git）。
+（URL 與 sha256 在腳本內，版本 7.0.2；`.tools/` 不進 git）。Windows 上 `camd`／`camctl`
+的 ffmpeg 查找順序見「Windows（x86_64）」節；`ffprobe` 仍以 `PATH` 搜尋。
 
 ```sh
 # 匯出「最後 3 分鐘到最後 1 分鐘」；相對時間的 anchor 是最後一段的 t_end
@@ -211,7 +212,8 @@ harness 在驗收環境跑不起來；`fixtures/gen_sview_m0.py`（重生 fixtur
 
 ## camd 常駐錄影與 camctl（M3 切片 1）
 
-`camd` 是常駐程序：拉流 → 寫段 → 更新索引，控制面只有一個 Unix socket。`camctl status`
+`camd` 是常駐程序：拉流 → 寫段 → 更新索引，控制面只有一個本機端點（Unix 為 Unix domain
+socket，Windows 為 named pipe）。`camctl status`
 與 `camctl list-segments` 透過它查狀態，不用碰索引檔。
 
 **socket 路徑解析順序**（第一個存在者為準，`--socket` 最優先）：
@@ -220,6 +222,11 @@ harness 在驗收環境跑不起來；`fixtures/gen_sview_m0.py`（重生 fixtur
 2. `$SVCAM_SOCKET`
 3. `$XDG_RUNTIME_DIR/sviewcam/camd.sock`
 4. `$HOME/.local/state/sviewcam/camd.sock`
+
+**Windows（named pipe）**：端點不是檔案路徑，解析順序是 `--socket` > `$SVCAM_SOCKET` >
+預設 `\\.\pipe\sviewcam-camd-<USERNAME>`。`USERNAME` 只保留 ASCII 英數字與 `._-`，其餘字元換成 `_`；空值時用
+`sviewcam-camd-default`。`--socket`／`$SVCAM_SOCKET` 可寫完整 `\\.\pipe\<name>`（也接受 `\\?\pipe\<name>`）
+或裸 pipe 名（自動補 `\\.\pipe\`）；裸名不可含 `\` 或 `/`，空名是參數錯誤。`camd`／`camctl`／`camui` 共用同一解析。
 
 **協議**：每行一個 JSON。請求 `{"id":1,"proto_version":1,"method":"status","params":{}}`，
 回應 `{"id":1,"result":{…}}` 或 `{"id":1,"error":{"code":"…","message":"…"}}`。
@@ -260,7 +267,7 @@ writer 會繼續嘗試，磁碟恢復後自動續寫，camd 不因此退出。
 
 - 啟動順序是「先 `recover` 再 bind socket」：復原掃描跑完才對外服務，`status` 看到的
   索引不是半復原狀態。
-- 單實例：`camd.lock` 與 socket 同目錄，內容是 pid。第二個 camd 非零 exit，訊息
+- 單實例：Unix 的 `camd.lock` 與 socket 同目錄，Windows 則放在資料目錄（`--dir`），內容都是 pid。第二個 camd 非零 exit，訊息
   `camd 已在執行（pid N，socket …，鎖 …）`；stale lock（pid 不存在）會接手。
 - 無相機時不退出：退避 1 s → 2 s → 4 s …（上限 30 s），`status.camera.state` 會是
   `Disconnected` 或 `WaitingForNic`（DNS／網路不可達）。
@@ -270,8 +277,9 @@ writer 會繼續嘗試，磁碟恢復後自動續寫，camd 不因此退出。
   「；」串接，不會讓後一次空窗覆蓋前一次。
 - 收工（SIGTERM／SIGINT）：先 `finish()` 關閉當前段並記 `finished`，之後拉流執行緒再送來的
   NAL／gap 一律忽略，不再開新段、不留 `.part`；索引列與磁碟 `.mkv` 一致。
-- socket 目錄權限：只有 **camd 這次自己新建** 的目錄會設成 `0700`；父目錄若本來就存在
+- socket 目錄權限（Unix）：只有 **camd 這次自己新建** 的目錄會設成 `0700`；父目錄若本來就存在
   （例如 `--socket /tmp/camd.sock` 的 `/tmp`），camd 一個位元都不改。socket 本身一律 `0600`。
+  Windows named pipe 不建立檔案，沒有這道權限步驟，也不會殘留 socket 檔。
 
 **`camctl status`／`list-segments` 退出碼**：`0` 成功；`2` socket 不存在／連不上／
 協議錯誤（`PROTO_VERSION`、`BAD_PARAMS` 等，錯誤訊息會印解析出的 socket 路徑）。
@@ -405,16 +413,16 @@ camd: 相機連線失敗 #1：io: Connection refused (os error 111)；退避 100
 - **AC③ 重開機後 60 秒內開始錄影**（真正重開機驗證）已移到 k33，本切片不驗。
 - Windows／macOS 的 `--install` 命令在 Linux 上只驗「非目前平台 rc=2、不寫檔」，
   實機 `schtasks`／`launchctl` 未在此環境執行。
-- **單實例鎖的判活（`/proc`）只在 Linux 驗證**：Linux 讀 `/proc/<pid>/stat`（殭屍 `Z`／
-  已死 `X` → stale）與 `/proc/<pid>/comm`（必須是 `camd`，pid 被其他程式重用 → stale）。
-  Windows／macOS 沒有 `/proc`，程式保守地把「有 pid 就算活著」（寧可拒絕啟動也不讓兩個
-  camd 搶同一個目錄）；這條保守行為未在實機驗證。
+- **單實例鎖的判活**：Linux 讀 `/proc/<pid>/stat`（殭屍 `Z`／已死 `X` → stale）與
+  `/proc/<pid>/comm`（必須是 `camd`，pid 被其他程式重用 → stale）已在 CI 驗證；Windows 改以
+  `OpenProcess` + `WaitForSingleObject` 判活（k41），但 stale 鎖接手未在 Windows 實機另行驗證；
+  macOS 沒有 `/proc`，仍保守地把「有 pid 就算活著」，也未在實機驗證。
 - `CAMD_ACC_FFPROBE` 優先序只是測試端環境變數解析（`ffprobe_bin_with` 單元測試釘住），
   不改產品程式；`CAMD_ACC_FFMPEG` 指向靜態套件時仍取同目錄 `ffprobe` 作為 fallback。
 
 ## camui 桌面前端（M4 切片 1＋切片 2 即時預覽＋切片 3 設定頁）
 
-`camui` 是 egui 桌面視窗：連到 `camd`（走 `camipc` 的 Unix socket 行協議），
+`camui` 是 egui 桌面視窗：連到 `camd`（走 `camipc` 的本機行協議：Unix socket；Windows named pipe），
 顯示狀態與 `list_segments` 時間軸、拖曳選點後用 `snapshot` 取 JPEG 並顯示、按鈕截圖／
 從選點範圍（預設 ±5 秒）匯出（吃 `export` 的進度事件、可取消），以及切片 2 的**即時預覽**
 （按鈕開關，背景序列輪詢 `live_frame`，一次只有一個請求在途，約 250 ms 一幀），與切片 3 的
@@ -575,19 +583,81 @@ controller 往返＋JPEG 解碼耗時、`sha256` 是解碼後 RGBA 的雜湊。`
 - 本切片沒有檔案選擇對話框（未引入 dialog crate）：路徑是文字欄＋預設命名。
 - ≤2 秒量測的是 controller 路徑（送出 snapshot → 收到 JPEG → 解碼成 RGBA，headless 可量）；
   egui texture 上傳與實際螢幕繪製未在此環境量測（devbox／CI 無桌面）。
-- Windows／macOS 的視窗與路徑行為未驗；`camui` 只在 Linux + 既有 camipc Unix socket 上驗。
+- Windows 的 `camui --headless` 已在 Windows CI 走 named pipe 端到端驗證；Windows GUI 實窗渲染與
+  macOS 視窗／路徑行為未驗。
 - 即時預覽的 GUI 實窗（按鈕、texture 上傳、螢幕繪製、實際拖曳與即時畫面手感）在
   devbox／CI 無顯示器環境**未驗**：AC①／②／③ 量的是 controller／headless 路徑與真 camd 的
   `live_frame`；GUI 與 headless 共用同一個 `CamuiController` 的 `live_frame_to`。
 - 設定頁 GUI 實窗（5／15 單選、套用按鈕、背景 worker 回應的視覺呈現與點擊）在無顯示器環境
   **未驗**；已驗的是 controller 假 backend 單元測試（非法 7 不送 IPC、成功回 config、`BUSY`／
   `BAD_PARAMS`／`INTERNAL`／`UNKNOWN_METHOD` 錯誤文字）與 headless `--set-retain` 對真 camd。
-- Windows／macOS 的設定頁、設定檔路徑與原子寫入未驗（Unix 路徑與 fsync 已驗）；Windows 仍用
-  `%APPDATA%` 設計但未實機跑。
-- Windows／macOS 的即時預覽未驗；`live_frame` cache 只支援 H.264 路徑（`-f h264`），
-  其他 codec 不在本切片。
+- Windows 的設定頁 GUI 未驗；設定檔路徑（`%APPDATA%\sviewcam\config.json`）與 `MoveFileExW`
+  原子替換已實作，但 Windows 上沒有自動化測試（`retain_config` 為 Unix-only）；macOS 未驗。
+- Windows 的 `live_frame`／即時預覽與 macOS 的即時預覽未納入自動化；`live_frame` cache 只支援
+  H.264 路徑（`-f h264`），其他 codec 不在本切片。
 - 截圖／匯出檔案選擇與進度細節以現有 IPC 參數為限；切片 2 新增 `live_frame`，切片 3 新增
   `set_config` 與 `status.config`（皆為加法兼容，既有方法語義不變）。
+
+## Windows（x86_64）
+
+k41 新增 Windows x86_64 建置與執行支援；Unix（Linux／macOS）既有行為不變。協議、方法、錯誤碼與
+`proto_version` 1 都和 Unix 相同，以下只列平台差異。
+
+### 端點、資料目錄與行程
+
+- **資料目錄**：`camd --dir` 仍為必填（與 Unix 相同）；`camctl autostart` 的 Windows 建議／預設值是
+  `%LOCALAPPDATA%\sviewcam`。單實例鎖在 Windows 放在 `--dir` 下的 `camd.lock`（Unix 仍與 socket 同目錄）。
+- **named pipe 端點**：預設 `\\.\pipe\sviewcam-camd-<USERNAME>`；`USERNAME` 只保留 ASCII 英數字與
+  `._-`，其餘字元換成 `_`，空值時用 `sviewcam-camd-default`。`--socket`／`$SVCAM_SOCKET` 的寫法與解析
+  順序見「camd 常駐錄影與 camctl」節。
+- pipe 不建立檔案，因此沒有 Unix socket 的 `0700`／`0600` 權限步驟，也不會殘留 socket 檔。
+- PowerShell 範例：
+
+```powershell
+$pipe = "\\.\pipe\sviewcam-camd-$env:USERNAME"
+camd.exe --dir "$env:LOCALAPPDATA\sviewcam" --socket $pipe --uri rtsp://192.168.1.1:554/test.264
+camctl.exe status --socket $pipe --json
+```
+
+- **關機**：Windows 以 `SetConsoleCtrlHandler` 設定與 Unix SIGTERM／SIGINT 相同的 shutdown flag；
+  Unix 訊號行為不變。
+- **同步 pipe 為何用 `PeekNamedPipe` 輪詢**：Windows 同步 named pipe 的 file object 會序列化 I/O；
+  同一 pipe 上阻塞中的 `ReadFile` 會擋住另一 handle 的 `WriteFile`，同步請求／回應會互等死鎖。
+  Windows 伺服端因此每 2 ms `PeekNamedPipe`，確認有資料才做一次 `ReadFile`，再交給既有 worker
+  寫回應；Unix 仍用 `BufReader` 行讀取。單行 64 KiB 上限、`LINE_TOO_LONG`、EOF 取消與其他錯誤碼不變。
+- **設定與權杖檔**：設定檔 `%APPDATA%\sviewcam\config.json`，以
+  `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` 原子替換；權杖檔 `%APPDATA%\sviewcam\token`，
+  Windows 上**不強制 ACL**（只靠使用者目錄預設權限，見「權杖紀律」）。`camctl autostart` 的 Windows
+  任務路徑與既有 `packaging/windows/camd-task.xml` 不變。
+
+### ffmpeg.exe 的位置
+
+- Windows 的 `camd`／`camctl` 不必把 `ffmpeg` 放進 `PATH`，`--ffmpeg` 可省略，解析順序為：
+  `--ffmpeg <PATH>` > 環境變數 `CAMD_ACC_FFMPEG` > 與執行檔同目錄的 `ffmpeg.exe` > `PATH` 的 `ffmpeg.exe`。
+- Unix 行為不變：`--ffmpeg` 省略時用 `ffmpeg`（找 `PATH`），`CAMD_ACC_FFMPEG` 仍只是測試端環境變數。
+- 因此 Windows 可把 `ffmpeg.exe` 放在 `camd.exe`／`camctl.exe` 旁，或安裝到 `PATH`。Windows CI 使用釘死
+  版本的 BtbN/FFmpeg-Builds `autobuild-2026-12-16-13-58` win64 GPL 靜態包
+  （`ffmpeg-n8.1.4-41-gffe6cbcbb3-win64-gpl-8.1.zip`，sha256
+  `2ccea6f639a37ca7fa8961513bec0ac23ec1e15e2aa95c16b8404fe0640802ce`）。`camui` 的截圖／匯出／
+  即時預覽都由 `camd` 呼叫 ffmpeg。
+
+### 測試與未驗邊界
+
+- Windows CI（`.github/workflows/windows.yml`）在 `windows-latest` 上跑
+  `cargo build -j 2 --locked --workspace --bins`、`camipc` 的 `windows_pipe`、`camui` 的 `windows_e2e`，
+  以及完整 `cargo test -j 2 --locked --workspace --no-fail-fast`。
+- 依賴 Unix 語意（訊號、Unix domain socket 檔、`/proc`、0700／0600 權限、unlink 開啟中檔案）的測試檔
+  以 `#![cfg(unix)]` 在 Windows 編成空測試；完整 target 清單與每個 target 的理由見本票 PR 說明。
+  Windows 端另以 `windows_pipe`（named pipe 協議、超長行、EOF）與 `windows_e2e`（camd-replay → camd →
+  camctl status/list-segments → camui --headless 截圖 → camctl export --ipc → ffprobe）覆蓋。
+- **未驗邊界**：
+  - `camui` GUI 實窗渲染、texture 上傳與按鈕互動在 Windows 沒有顯示器環境，未驗；Windows CI 只跑
+    `camui --headless`。
+  - Windows 權杖檔的 ACL 未強制、未驗（只靠使用者目錄預設權限）。
+  - `SetConsoleCtrlHandler` 關機路徑（Ctrl-C／Ctrl-Break／關閉 console）沒有自動化測試；Windows 上
+    關機時最後一段收尾的實機行為未驗。
+  - macOS 不在本票範圍：本次沒有在 macOS 上建置或執行測試，既有 macOS 行為未驗。
+  - Windows 上的設定頁 GUI、設定持久化與 `live_frame`／即時預覽未納入自動化測試。
 
 ## 權杖紀律
 
