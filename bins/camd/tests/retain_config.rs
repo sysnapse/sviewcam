@@ -100,6 +100,42 @@ impl Daemon {
         panic!("camd 沒有在 10 秒內就緒");
     }
 
+    /// 無 `--config-file` 且移除 HOME／XDG_CONFIG_HOME：camd 仍要啟動，
+    /// `persisted=false`、`config_file=null`，set_config 只在執行期生效。
+    fn start_without_config_file(dir: &Path, socket: &Path) -> Self {
+        let log_path = dir.join("camd.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut cmd = Command::new(require_bin("camd"));
+        cmd.arg("--dir")
+            .arg(dir.join("data"))
+            .arg("--socket")
+            .arg(socket)
+            .arg("--uri")
+            .arg("rtsp://127.0.0.1:1/nothing.264")
+            .env_remove("HOME")
+            .env_remove("XDG_CONFIG_HOME");
+        let child = cmd
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("spawn camd");
+        let mut daemon = Self { child };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(mut client) = Client::connect(socket) {
+                if client.call("ping", json!({})).is_ok() {
+                    return daemon;
+                }
+            }
+            if let Ok(Some(status)) = daemon.child.try_wait() {
+                let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+                panic!("camd 提前退出（{status:?}）；log:\n{log}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("camd 沒有在 10 秒內就緒");
+    }
+
     fn stop_graceful(mut self) {
         unsafe {
             libc::kill(self.child.id() as i32, libc::SIGTERM);
@@ -392,5 +428,144 @@ fn write_failure_returns_internal_and_leaves_memory_and_ring_unchanged() {
     assert!(leftovers.is_empty(), "失敗後不得留 tmp：{leftovers:?}");
     assert!(blocker.is_file());
     drop(daemon);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strict_single_key_and_boundary_values_rejected_without_file_change() {
+    let dir = unique_dir("strict");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("camd.sock");
+    let config_file = dir.join("config.json");
+    let _daemon = Daemon::start(&dir, &socket, &config_file);
+
+    // 先成功寫一次 15，讓後續拒絕必須驗證「檔案位元組不變」。
+    set_config_raw(&socket, json!({"retain_minutes": 15})).expect("合法 15 應成功");
+    let before_view = config_view(&socket);
+    let before_bytes = std::fs::read(&config_file).unwrap();
+
+    let invalid = [
+        json!({"retain_minutes": 15, "x": 1}),
+        json!({"other": "x", "retain_minutes": 5}),
+        json!({"retain_minutes": 5, "": "x"}),
+        json!({}),
+        json!({"retain_minutes": 4}),
+        json!({"retain_minutes": 6}),
+        json!({"retain_minutes": 14}),
+        json!({"retain_minutes": 16}),
+    ];
+    for params in invalid {
+        let err = set_config_raw(&socket, params.clone())
+            .expect_err(&format!("非法 params 應被拒絕：{params}"));
+        assert_eq!(
+            err.code.as_str(),
+            "BAD_PARAMS",
+            "params={params} 應回 BAD_PARAMS，實得 {err:?}"
+        );
+        assert_eq!(
+            config_view(&socket),
+            before_view,
+            "拒絕 {params} 後 status.config 不得改變"
+        );
+        assert_eq!(
+            std::fs::read(&config_file).unwrap(),
+            before_bytes,
+            "拒絕 {params} 後設定檔位元組不得改變"
+        );
+    }
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "拒絕後不得留 tmp：{leftovers:?}");
+    assert_eq!(config_view(&socket), before_view);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_config_path_keeps_runtime_value_with_persisted_false() {
+    let dir = unique_dir("noconfig");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("camd.sock");
+    let _daemon = Daemon::start_without_config_file(&dir, &socket);
+
+    let before = config_view(&socket);
+    assert_eq!(before["retain_minutes"], 5, "{before}");
+    assert_eq!(before["source"], "default", "{before}");
+    assert_eq!(before["config_file"], Value::Null, "{before}");
+    assert_eq!(before["persisted"], false, "{before}");
+
+    let ok = set_config_raw(&socket, json!({"retain_minutes": 15})).expect("仍可在執行期設定");
+    let returned = &ok["config"];
+    assert_eq!(returned["retain_minutes"], 15, "{returned}");
+    assert_eq!(returned["retain_window_ms"], 900_000, "{returned}");
+    assert_eq!(returned["source"], "runtime", "{returned}");
+    assert_eq!(returned["config_file"], Value::Null, "{returned}");
+    assert_eq!(returned["persisted"], false, "{returned}");
+    let after = config_view(&socket);
+    assert_eq!(after, *returned, "status.config 要與回應一致");
+    let log = log_text(&dir);
+    assert!(
+        log.contains("持久化停用"),
+        "無 config 路徑要在 stderr 留警告，log={log}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_set_config_serializes_file_and_memory() {
+    let dir = unique_dir("concurrent");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("camd.sock");
+    let config_file = dir.join("config.json");
+    let _daemon = Daemon::start(&dir, &socket, &config_file);
+
+    for round in 0..12 {
+        let s5 = socket.clone();
+        let s15 = socket.clone();
+        let t5 = std::thread::spawn(move || {
+            set_config_raw(&s5, json!({"retain_minutes": 5}))
+                .map(|v| v["config"]["retain_minutes"].clone())
+        });
+        let t15 = std::thread::spawn(move || {
+            set_config_raw(&s15, json!({"retain_minutes": 15}))
+                .map(|v| v["config"]["retain_minutes"].clone())
+        });
+        let r5 = t5.join().unwrap();
+        let r15 = t15.join().unwrap();
+        assert!(r5.is_ok(), "round {round}: set 5 失敗 {r5:?}");
+        assert!(r15.is_ok(), "round {round}: set 15 失敗 {r15:?}");
+        let v5 = r5.unwrap();
+        assert!(
+            v5.as_u64() == Some(5) || v5.as_u64() == Some(15),
+            "round {round}: 回應值必須是 5 或 15，實得 {v5}"
+        );
+
+        // 兩個請求都回來後，status、記憶體窗與設定檔必須一致且是合法檔案。
+        let view = config_view(&socket);
+        let minutes = view["retain_minutes"].as_u64().expect("retain_minutes");
+        assert!(minutes == 5 || minutes == 15, "round {round}: {view}");
+        assert_eq!(
+            view["retain_window_ms"],
+            minutes * 60_000,
+            "round {round}: {view}"
+        );
+        let on_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_file).unwrap()).unwrap();
+        assert_eq!(
+            on_disk,
+            json!({"version": 1, "retain_minutes": minutes}),
+            "round {round}: 設定檔要與最終狀態一致"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "round {round}: 不得留 tmp：{leftovers:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -804,4 +804,59 @@ mod tests {
         assert_eq!(w.error_seq(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
+    /// k37：set_retention_window_ms 遇到 trim 失敗時還原 window；但 trim 途中
+    /// 已刪掉的段不會被恢復（部分刪除就是部分刪除，索引與磁碟都維持已刪狀態）。
+    #[test]
+    fn trim_failure_restores_window_and_keeps_already_deleted_segments_deleted() {
+        let dir = tmp_dir("trim-fail-rollback");
+        let (mut w, _report) = RingWriter::open(RingConfig::new(&dir)).unwrap();
+        w.nal_at(&SPS, 0);
+        w.nal_at(&PPS, 0);
+        w.nal_at(&IDR, 0);
+        w.nal_at(&P, 1000);
+        w.nal_at(&IDR, 2000);
+        w.nal_at(&P, 3000);
+        w.nal_at(&IDR, 4000);
+        w.nal_at(&P, 5000);
+        w.nal_at(&IDR, 6000);
+        w.nal_at(&P, 7000);
+        w.finish().unwrap();
+        let before = w.index().rows().unwrap();
+        assert_eq!(before.len(), 4, "應有三段已閉合＋最後一段：{before:?}");
+        let oldest = before[0].clone();
+        let blocked = before[1].clone();
+        let old_window = w.config().retention.window_ms;
+        assert_eq!(old_window, 300_000, "預設保留窗 5 分鐘");
+
+        // 把第二舊的段檔換成同名目錄，讓 trim 在第一段刪除後、第二段刪除時失敗。
+        let blocked_path = dir.join(&blocked.name);
+        fs::remove_file(&blocked_path).unwrap();
+        fs::create_dir_all(&blocked_path).unwrap();
+
+        let err = w.set_retention_window_ms(1).expect_err("trim 應失敗");
+        assert!(!err.to_string().is_empty(), "失敗要帶錯誤訊息");
+        let after = w.index().rows().unwrap();
+        assert_eq!(
+            after.len(),
+            3,
+            "第一段已刪、第二段刪除失敗：索引應剩 3 段（不做部分回滾）：{after:?}"
+        );
+        assert!(
+            !after.iter().any(|r| r.segment_id == oldest.segment_id),
+            "第一段的索引列不應被恢復：{after:?}"
+        );
+        assert_eq!(
+            after[0].segment_id, blocked.segment_id,
+            "第二段（失敗點）的索引列應保留：{after:?}"
+        );
+        assert_eq!(
+            w.config().retention.window_ms,
+            old_window,
+            "trim 失敗後 window 必須還原為舊值"
+        );
+        assert!(!dir.join(&oldest.name).exists(), "第一段的檔案不應被恢復");
+        assert!(blocked_path.is_dir(), "失敗點的目錄仍在");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

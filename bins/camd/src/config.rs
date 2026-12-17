@@ -212,10 +212,17 @@ fn internal(message: impl Into<String>) -> ErrorObj {
 
 /// `set_config`：嚴格 5/15；先寫檔成功才動記憶體與 RingWriter。
 pub fn set_config(shared: &Shared, params: &Value) -> Result<Value, ErrorObj> {
-    if !params.is_object() {
-        return Err(bad_params("params 必須是物件"));
+    let obj = params
+        .as_object()
+        .ok_or_else(|| bad_params("params 必須是物件"))?;
+    // 嚴格單一鍵：只准 retain_minutes，任何其他鍵（含空字串鍵）都在任何狀態／
+    // 檔案變更之前拒絕。
+    if obj.len() != 1 || !obj.contains_key("retain_minutes") {
+        return Err(bad_params(
+            "params 只接受 {\"retain_minutes\": 5|15}，不得有其他鍵",
+        ));
     }
-    let minutes = params
+    let minutes = obj
         .get("retain_minutes")
         .and_then(Value::as_u64)
         .ok_or_else(|| bad_params("retain_minutes 必須是整數 5 或 15"))?;
@@ -228,13 +235,14 @@ pub fn set_config(shared: &Shared, params: &Value) -> Result<Value, ErrorObj> {
         return Err(busy);
     }
 
-    let (config_file, cli_override) = {
-        let config = shared
-            .config
-            .lock()
-            .map_err(|_| internal("設定狀態鎖損壞"))?;
-        (config.config_file.clone(), config.cli_override)
-    };
+    // config 鎖包住「寫檔 → ring 更新 → 記憶體更新」，讓並發 set_config 序列化；
+    // 鎖序固定 config → ring，status 先複製 config 再取 ring，不會交叉死鎖。
+    let mut config = shared
+        .config
+        .lock()
+        .map_err(|_| internal("設定狀態鎖損壞"))?;
+    let config_file = config.config_file.clone();
+    let cli_override = config.cli_override;
 
     let wrote_file = if let Some(path) = &config_file {
         write_persisted(path, minutes).map_err(|e| {
@@ -261,18 +269,12 @@ pub fn set_config(shared: &Shared, params: &Value) -> Result<Value, ErrorObj> {
         }
     }
 
-    let view = {
-        let mut config = shared
-            .config
-            .lock()
-            .map_err(|_| internal("設定狀態鎖損壞"))?;
-        config.retain_minutes = minutes;
-        config.retain_window_ms = window_ms;
-        config.source = ConfigSource::Runtime;
-        config.cli_override = cli_override;
-        config.persisted = wrote_file;
-        config.view()
-    };
+    config.retain_minutes = minutes;
+    config.retain_window_ms = window_ms;
+    config.source = ConfigSource::Runtime;
+    config.cli_override = cli_override;
+    config.persisted = wrote_file;
+    let view = config.view();
     Ok(json!({ "config": view }))
 }
 
@@ -321,6 +323,20 @@ mod tests {
             assert!(err.contains(needle), "body={body} err={err}");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_without_config_file_disables_persistence() {
+        let (state, warnings) = ConfigState::load(None, None);
+        assert!(warnings.is_empty(), "無 config 路徑不該有壞檔警告：{warnings:?}");
+        assert_eq!(state.retain_minutes, 5);
+        assert_eq!(state.retain_window_ms, 300_000);
+        assert_eq!(state.source, ConfigSource::Default);
+        assert_eq!(state.config_file, None);
+        assert!(!state.persisted, "無 config 路徑時 persisted 必須為 false");
+        let view = state.view();
+        assert_eq!(view["config_file"], Value::Null);
+        assert_eq!(view["persisted"], false);
     }
 
     #[test]

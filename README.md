@@ -491,11 +491,15 @@ controller 往返＋JPEG 解碼耗時、`sha256` 是解碼後 RGBA 的雜湊。`
 `ok:true`、頂層 `config` 填 camd 回傳的 `config` 物件、`status.config` 同步為新值；非法值（例如 7）
 或 camd 回錯誤時 `ok:false`、rc=2、`config:null`，錯誤在 `error`（camui 端非法值不送 IPC）；
 舊 camd 回 `UNKNOWN_METHOD` 亦同。成功時 camd 依下方 `set_config` 契約寫入設定檔。
+`--set-retain` 與 `--live-ms` 同時給時，**`--set-retain` 優先**：只跑設定流程，`live` 不執行、
+固定維持 `null`。`--set-retain` 流程第一步 `status` 就失敗時，`config` 為 `null`、錯誤在 `error`。
 
 ### 執行期保留窗 IPC：`set_config` 與持久化（切片 3，加法兼容；`proto_version` 仍為 1）
 
-- 請求：`{"method":"set_config","params":{"retain_minutes":5|15}}`。只接受整數 5 或 15；缺欄位、
-  字串、其他數字（例如 7）一律回 `BAD_PARAMS`，且**不改值、不寫檔**。
+- 請求：`{"method":"set_config","params":{"retain_minutes":5|15}}`。**params 只接受這唯一一個鍵**：
+  必須是物件且只含 `retain_minutes`；任何其他鍵（例如 `x`、`other`、空字串鍵）一律回
+  `BAD_PARAMS`，形狀檢查在任何狀態／檔案變更之前完成。值只接受整數 5 或 15；缺欄位、字串、
+  其他數字（例如 4／6／7／14／16）一律回 `BAD_PARAMS`，且**不改值、不寫檔**。
 - 成功回應：`{"config":{...}}`，物件欄位與 `status.config` 相同。`PROTO_VERSION` 維持 1；
   舊 camd 對未知方法回 `UNKNOWN_METHOD`，camui 顯示「camd 版本不支援設定」。
 - 錯誤：`BAD_PARAMS`（參數非法）；`BUSY`（`export`／`snapshot` 長任務正在進行，先不搶 trim／
@@ -515,6 +519,9 @@ controller 往返＋JPEG 解碼耗時、`sha256` 是解碼後 RGBA 的雜湊。`
   `handle_nal`／切段條件／`close_segment`／`trim` 判斷式。15→5 在 `set_config` 內立即 trim 到
   5 分鐘窗（`latest_end - oldest_start > window + segment_ms` 才刪，索引列與磁碟檔一起移除）；
   5→15 只更新視窗、不刪段，之後新進段保留到 15 分鐘。**提高保留窗不會恢復已刪段**。
+  trim 途中若某段刪除失敗（例如檔案被權限阻擋或替換成目錄），`set_retention_window_ms` 還原
+  window 並回 `INTERNAL`；但**失敗前已刪掉的段不會回滾**（索引列與磁碟檔維持已刪狀態），屬
+  部分完成，不假裝原子。
 - 持久化（預設開啟）：Unix `<config>/sviewcam/config.json`（`XDG_CONFIG_HOME` 或
   `HOME/.config`）；Windows `%APPDATA%\sviewcam\config.json`；可用 `camd --config-file <PATH>`
   覆寫。內容 `{"version":1,"retain_minutes":5|15}`。啟動優先序：**CLI `--retain-minutes` 顯式
