@@ -137,6 +137,7 @@ fn assert_service_recovers(socket: &Path, camd_pid: u32, out_dir: &Path, last_ms
     );
     assert_eq!(code, 0, "下一個匯出應成功；stdout={stdout} stderr={stderr}");
     let v: Value = serde_json::from_str(&stdout).expect("headless JSON");
+    common::assert_headless_config_null(&v);
     assert_eq!(v["ok"], true);
     assert!(next.is_file(), "下一個匯出檔應存在");
 }
@@ -227,6 +228,7 @@ fn cancel_request_cancels_running_export_and_daemon_stays_alive() {
     let (stdout, stderr) = read_pipe(&mut child);
     let v: Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("headless 輸出應為 JSON（{e}）：{stdout} stderr={stderr}"));
+    common::assert_headless_config_null(&v);
     assert_eq!(v["ok"], false);
     assert_eq!(v["error"]["code"], "CANCELLED");
     assert!(!output.exists(), "被取消的匯出不應留下完成檔");

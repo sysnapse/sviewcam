@@ -277,6 +277,62 @@ impl Daemon {
         daemon
     }
 
+    /// 與 [`Self::start`] 相同，另帶 `--config-file`（k37 設定持久化測試用）。
+    pub fn start_with_config(
+        data_dir: &Path,
+        socket: &Path,
+        uri: &str,
+        ffmpeg: &Path,
+        config_file: &Path,
+    ) -> Self {
+        fs::create_dir_all(data_dir).unwrap();
+        if let Some(parent) = socket.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let log_path = data_dir.join("camd.log");
+        let log = fs::File::create(&log_path).unwrap();
+        let child = Command::new(require_bin("camd"))
+            .arg("--dir")
+            .arg(data_dir)
+            .arg("--socket")
+            .arg(socket)
+            .arg("--uri")
+            .arg(uri)
+            .arg("--ffmpeg")
+            .arg(ffmpeg)
+            .arg("--config-file")
+            .arg(config_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .expect("spawn camd");
+        let pid = child.id();
+        let mut daemon = Self {
+            child,
+            pid,
+            data_dir: data_dir.to_path_buf(),
+            socket: socket.to_path_buf(),
+            log_path,
+        };
+        let ready = wait_until(Duration::from_secs(10), || {
+            if !socket.exists() {
+                return false;
+            }
+            let mut client = match camipc::Client::connect(socket) {
+                Ok(c) => c,
+                Err(_) => return false,
+            };
+            client.call("ping", json!({})).is_ok()
+        });
+        if !ready {
+            let log = fs::read_to_string(&daemon.log_path).unwrap_or_default();
+            let _ = daemon.child.kill();
+            let _ = daemon.child.wait();
+            panic!("camd 沒有在 10 秒內就緒；log:\n{log}");
+        }
+        daemon
+    }
+
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
@@ -342,6 +398,43 @@ pub fn wait_segments(socket: &Path, at_least: u64, timeout: Duration) -> Value {
 }
 
 /// 跑 `camui --headless`，回傳 (exit code, stdout, stderr)。
+
+/// headless stdout 的固定頂層鍵（單一物件、不隨版本增刪鍵）；逐鍵比對，不接受只查子集。
+pub const HEADLESS_TOP_LEVEL_KEYS: [&str; 10] = [
+    "config",
+    "error",
+    "export",
+    "export_progress",
+    "live",
+    "ok",
+    "snapshot",
+    "socket",
+    "status",
+    "timeline",
+];
+
+pub fn assert_headless_top_level_keys(value: &Value) {
+    let obj = value
+        .as_object()
+        .unwrap_or_else(|| panic!("headless 輸出應為 JSON 物件：{value}"));
+    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        HEADLESS_TOP_LEVEL_KEYS.to_vec(),
+        "headless 頂層鍵必須逐鍵對上固定集合（含 config）：{value}"
+    );
+}
+
+/// 既有 headless 用法（未用 `--set-retain`）：固定鍵集合且 `config` 必須是 null。
+pub fn assert_headless_config_null(value: &Value) {
+    assert_headless_top_level_keys(value);
+    assert!(
+        value["config"].is_null(),
+        "未用 --set-retain 時 config 必須是 null：{value}"
+    );
+}
+
 pub fn run_camui_headless<I, S>(socket: &Path, output_dir: &Path, args: I) -> (i32, String, String)
 where
     I: IntoIterator<Item = S>,

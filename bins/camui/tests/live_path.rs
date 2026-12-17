@@ -88,6 +88,7 @@ fn live_snapshot_export_and_structured_error_over_real_ipc() {
     );
     assert_eq!(code, 2, "錯誤應 rc=2；stderr={stderr}");
     let value: Value = serde_json::from_str(&stdout).expect("headless stdout 應為 JSON");
+    common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], false);
     assert_eq!(value["error"]["code"], "BAD_PARAMS");
     assert!(value["error"]["message"].as_str().is_some());

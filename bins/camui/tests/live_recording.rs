@@ -196,6 +196,7 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
     );
     assert_eq!(code, 0, "預覽退出後匯出應成功；stderr={stderr}\nstdout={stdout}");
     let value: Value = serde_json::from_str(&stdout).expect("headless stdout JSON");
+    common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], true, "{value}");
     assert!(export_path.is_file(), "匯出檔應存在");
 
