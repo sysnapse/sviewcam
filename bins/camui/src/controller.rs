@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::backend::{Backend, CamuiError, IpcBackend};
 use crate::decode::decode_jpeg;
+use crate::sha256::sha256_hex;
 use crate::timeline::Timeline;
 
 /// 一次回看截圖的結果（解碼後圖片＋IPC 回報欄位＋耗時）。
@@ -24,6 +25,29 @@ pub struct PreviewResult {
     pub segment_idr_at_ms: u64,
     /// 從送出 snapshot 請求到解碼完成的牆鐘毫秒（含 IPC、ffmpeg、讀檔、JPEG 解碼）。
     pub elapsed_ms: u64,
+    pub rgba: Vec<u8>,
+}
+
+/// 一次即時預覽（`live_frame`）的結果：JPEG 解碼後的 RGBA＋計時欄位。
+#[derive(Debug, Clone)]
+pub struct LiveResult {
+    pub output: PathBuf,
+    /// 最後一個 VCL NAL 抵達時的串流毫秒。
+    pub frame_ms: u64,
+    /// `frame_ms + age_ms` 的衍生串流時間（不是 host 時間）。
+    pub stream_now_ms: u64,
+    /// camd 單調時鐘量的「距最後 VCL NAL 抵達多久」。
+    pub age_ms: u64,
+    pub max_age_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    /// camd 解碼（ffmpeg）耗時，不含 IPC 與 JPEG 解碼。
+    pub decode_ms: u64,
+    /// controller 路徑耗時：送出請求→收到 JPEG→解碼完成。
+    pub elapsed_ms: u64,
+    /// 解碼後 RGBA8 的 SHA-256。
+    pub sha256: String,
     pub rgba: Vec<u8>,
 }
 
@@ -137,6 +161,65 @@ impl CamuiController {
             })?;
         }
         Ok(output)
+    }
+
+    /// 預設即時預覽輸出：`<output_dir>/live.jpg`（絕對路徑；每幀覆寫）。
+    pub fn default_live_path(&self) -> PathBuf {
+        abs_output_dir(&self.output_dir).join("live.jpg")
+    }
+
+    /// 即時預覽一幀：請求 camd 的 `live_frame`，讀回 JPEG 並解碼成 RGBA。
+    pub fn live_frame_to(&mut self, output: &Path) -> Result<LiveResult, CamuiError> {
+        self.generation = self.generation.wrapping_add(1);
+        let output = if output.is_absolute() {
+            output.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| CamuiError::Io(format!("無法取得 cwd：{e}")))?
+                .join(output)
+        };
+        if output.is_dir() {
+            return Err(CamuiError::Usage(format!(
+                "輸出路徑不能是目錄：{}",
+                output.display()
+            )));
+        }
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| CamuiError::Io(format!("建立輸出目錄 {} 失敗：{e}", parent.display())))?;
+        }
+        let started = Instant::now();
+        let value = self.backend.live_frame(&output)?;
+        let bytes = fs::read(&output).map_err(|e| {
+            CamuiError::Io(format!("讀取 live_frame 輸出 {} 失敗：{e}", output.display()))
+        })?;
+        let decoded = decode_jpeg(&bytes).map_err(CamuiError::Decode)?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let live = value.get("live").cloned().unwrap_or(Value::Null);
+        let sha256 = sha256_hex(&decoded.rgba);
+        Ok(LiveResult {
+            output,
+            frame_ms: live.get("frame_ms").and_then(Value::as_u64).unwrap_or(0),
+            stream_now_ms: live
+                .get("stream_now_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            age_ms: live.get("age_ms").and_then(Value::as_u64).unwrap_or(0),
+            max_age_ms: live
+                .get("max_age_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(2000),
+            width: decoded.width,
+            height: decoded.height,
+            bytes: live
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(bytes.len() as u64),
+            decode_ms: live.get("decode_ms").and_then(Value::as_u64).unwrap_or(0),
+            elapsed_ms,
+            sha256,
+            rgba: decoded.rgba,
+        })
     }
 
     /// 匯出（可收 progress 事件）；成功回傳 camd 的 ExportReport JSON。

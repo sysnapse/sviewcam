@@ -6,5 +6,6 @@
 pub mod backend;
 pub mod controller;
 pub mod decode;
+pub mod sha256;
 pub mod timeline;
 pub mod ui;
