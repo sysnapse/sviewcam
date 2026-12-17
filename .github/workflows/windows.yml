@@ -1,0 +1,86 @@
+name: Windows CI
+
+# k41：Windows x86_64 建置與全 workspace 測試（named pipe 傳輸層、headless e2e）。
+# 釘版的 BtbN/FFmpeg-Builds 靜態 build：`latest` 會移動，所以用 dated tag + sha256。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FFMPEG_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-16-13-58/ffmpeg-n8.1.4-41-gffe6cbcbb3-win64-gpl-8.1.zip
+  FFMPEG_SHA256: 2ccea6f639a37ca7fa8961513bec0ac23ec1e15e2aa95c16b8404fe0640802ce
+
+jobs:
+  windows:
+    name: windows build + workspace tests + named pipe e2e
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install pinned ffmpeg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+          Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:FFMPEG_SHA256) {
+            Write-Error "ffmpeg sha256 不符：預期 $($env:FFMPEG_SHA256)，實際 $actual"
+            exit 1
+          }
+          $dest = Join-Path $env:RUNNER_TEMP "ffmpeg"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $exe = Get-ChildItem -Path $dest -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $exe) { Write-Error "zip 內找不到 ffmpeg.exe"; exit 1 }
+          $dir = $exe.DirectoryName
+          if (-not (Test-Path (Join-Path $dir "ffprobe.exe"))) {
+            Write-Error "zip 內找不到 ffprobe.exe"
+            exit 1
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $dir
+          & "$dir\ffmpeg.exe" -version | Select-Object -First 1
+          & "$dir\ffprobe.exe" -version | Select-Object -First 1
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: cargo build --workspace --bins
+        run: cargo build -j 2 --locked --workspace --bins
+
+      - name: camipc windows_pipe
+        timeout-minutes: 8
+        run: cargo test -j 2 --locked -p camipc --test windows_pipe -- --nocapture
+
+      - name: camui windows_e2e
+        timeout-minutes: 8
+        run: cargo test -j 2 --locked -p camui --test windows_e2e -- --nocapture
+
+      - name: cargo test --workspace --no-fail-fast
+        timeout-minutes: 15
+        run: cargo test -j 2 --locked --workspace --no-fail-fast
+
+      - name: Upload failing segments
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k41-windows-failing-segments
+          path: target/k15-fail-*.mkv
+          if-no-files-found: ignore
