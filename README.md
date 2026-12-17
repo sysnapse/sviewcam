@@ -412,16 +412,19 @@ camd: 相機連線失敗 #1：io: Connection refused (os error 111)；退避 100
 - `CAMD_ACC_FFPROBE` 優先序只是測試端環境變數解析（`ffprobe_bin_with` 單元測試釘住），
   不改產品程式；`CAMD_ACC_FFMPEG` 指向靜態套件時仍取同目錄 `ffprobe` 作為 fallback。
 
-## camui 桌面前端（M4 切片 1）
+## camui 桌面前端（M4 切片 1＋切片 2 即時預覽）
 
-`camui` 是 egui 桌面視窗：連到既有 `camd`（走 `camipc` 的 Unix socket 行協議，不改任何 camd 方法），
+`camui` 是 egui 桌面視窗：連到 `camd`（走 `camipc` 的 Unix socket 行協議），
 顯示狀態與 `list_segments` 時間軸、拖曳選點後用 `snapshot` 取 JPEG 並顯示、按鈕截圖／
-從選點範圍（預設 ±5 秒）匯出（吃 `export` 的進度事件、可取消）。沒有相機時只要 camd 有已落盤段仍可回看。
+從選點範圍（預設 ±5 秒）匯出（吃 `export` 的進度事件、可取消），以及切片 2 的**即時預覽**
+（按鈕開關，背景序列輪詢 `live_frame`，一次只有一個請求在途，約 250 ms 一幀）。沒有相機時
+只要 camd 有已落盤段仍可回看。
 
 ```
 camui [--socket <PATH>] [--output-dir <DIR>]
 camui --headless [--socket <PATH>] [--output-dir <DIR>]
       [--at-ms <MS>] [--export [--from-ms <MS> --to-ms <MS>] [--output <PATH>] [--force]]
+      [--live-ms <MS>]
 ```
 
 - `--socket` 省略時與 `camctl` 同一解析順序（`$SVCAM_SOCKET` → `$XDG_RUNTIME_DIR/sviewcam/camd.sock`
@@ -436,6 +439,13 @@ camui --headless [--socket <PATH>] [--output-dir <DIR>]
   由 camd 的「連線 EOF 即取消」語義停止長任務。關窗後行程退出、camd 繼續錄影。
 - 匯出結果面板顯示 `outputs`／`gaps`／`excluded_segments`／`warnings`；錯誤一律顯示結構化
   `{code, message, data}`（不 panic）。
+- **即時預覽**：按「即時預覽」開始、按「停止即時預覽」或關窗即停；關閉／關窗時若
+  `live_frame` 正在解碼，camui 行程結束使連線關閉，camd 依 `on_disconnect` 取消並回收
+  ffmpeg 子程序。UI 顯示規則：`NO_FRAME`（開頭尚無可解 IDR）顯示「等待畫面」，不是錯誤卡片；
+  `LIVE_STALE` 顯示「畫面停滯（age > 2000 ms）」；`BUSY`（其他長任務佔用中）靜默重試；
+  其他錯誤顯示結構化 `{code, message, data}` 並停止輪詢，不影響 camd 錄影。
+  若 camd 版本不支援即時預覽而回 `UNKNOWN_METHOD`，camui 以結構化錯誤顯示並停止即時預覽
+  （其他既有功能照常；headless 遇 `UNKNOWN_METHOD` 為 `ok:false`、rc=2）。
 
 ### `camui --headless`（CI／退出測試入口，與 GUI 共用同一個 `CamuiController`）
 
@@ -450,7 +460,8 @@ headless 只跑一次 controller 路徑，stdout 固定輸出以下 JSON（單�
 | `snapshot` | `{at_ms, actual_ms, width, height, path, segment, segment_idr_at_ms, elapsed_ms}` 或 `null` |
 | `export` | `export` 的 `ExportReport` 物件，或 `null` |
 | `export_progress` | 收到的 progress 事件陣列（可能為空） |
-| `error` | `{code, message, data?}` 或 `null`（`code` 沿用 camipc 錯誤碼，如 `BAD_PARAMS`／`CANCELLED`／`BUSY`） |
+| `live` | 未給 `--live-ms` 時為 `null`；否則 `{duration_ms, count, median_interval_ms, max_age_ms, frames, error}`（見下） |
+| `error` | `{code, message, data?}` 或 `null`（`code` 沿用 camipc 錯誤碼，如 `BAD_PARAMS`／`CANCELLED`／`BUSY`／`NO_FRAME`／`LIVE_STALE`） |
 
 `timeline.last_ms` 是最後一段的 `t_end_ms`，也是 **exclusive 右端**（camd snapshot 要求
 `at_ms < available_to`，即 `at_ms < last_ms`）；可回看的最大整數時間點是 `last_ms - 1`。
@@ -460,14 +471,58 @@ headless 只跑一次 controller 路徑，stdout 固定輸出以下 JSON（單�
 `--headless` 的 `snapshot` 結果欄位與 GUI 一樣來自同一個 controller（含 IPC、ffmpeg、讀檔與
 JPEG 解碼）。
 
+`--live-ms <MS>`：以 headless 序列輪詢 `live_frame` 持續 `MS` 毫秒（與 GUI 同一個 controller、
+同一個 250 ms 間隔，一次只送一個請求）。`live.frames` 每筆欄位固定為：
+`{seq, wall_ms, frame_ms, stream_now_ms, age_ms, width, height, path, bytes, decode_ms,
+elapsed_ms, sha256}`，其中 `wall_ms` 是相對開始輪詢的 host 單調毫秒、`elapsed_ms` 是該幀
+controller 往返＋JPEG 解碼耗時、`sha256` 是解碼後 RGBA 的雜湊。`live.median_interval_ms`
+是相鄰 `wall_ms` 差的中位數（下中位整數）。任一幀發生錯誤即停止並回 `ok:false`、rc=2，
+`live.error` 與頂層 `error` 都是結構化錯誤；`live.count` 只算成功幀。
+
+### `camd` 即時預覽 IPC：`live_frame`（切片 2，加法兼容；`proto_version` 仍為 1）
+
+- 請求：`{"method":"live_frame","params":{"output":"<絕對路徑 jpg>"}}`。`output` 必須是絕對路徑、
+  父目錄存在、不是目錄；同名輸出會覆蓋；暫存檔（`.k36-<pid>-live-<n>.{h264,jpg}.tmp`）放在
+  `output` 同目錄，成功後 rename 到 `output`，失敗或取消一律清除。
+- 成功回應：`{"live":{"output":"<路徑>","frame_ms":<串流毫秒>,"stream_now_ms":<串流毫秒>,
+  "age_ms":<毫秒>,"max_age_ms":2000,"width":<px>,"height":<px>,"bytes":<jpg 位元組>,
+  "decode_ms":<ffmpeg 解碼毫秒>}}`。
+  - `frame_ms`：最後一個 VCL NAL（IDR/P slice）抵達時對應的串流時間（camd 單調時鐘）。
+  - `age_ms`：camd 單調時鐘量到「解碼開始前距最後一個 VCL NAL 抵達多久」。
+  - `stream_now_ms`：衍生的串流時間，定義為 `frame_ms + age_ms`，**不是 host 時間**。
+  - `decode_ms`：本次 ffmpeg 解碼耗時。
+- 畫面來源：camd 在記憶體保存「最近一個 IDR 起的最新 GOP」＋目前 SPS/PPS（**只支援 H.264**，
+  ffmpeg 以 `-f h264` 解 Annex-B），上限 **8 MiB**（超過就丟棄該 GOP 等下一個 IDR，不影響錄影）。
+  cache 於 `stream` 連線重啟、`gap`／`implicit_gap`、`Rst`／`ConnectFailed`／`Finished` 事件時清空；
+  清空後要等下一個 IDR。`live_frame` 不佔 `tasks` 長任務鎖，也不改既有
+  `status`／`list_segments`／`snapshot`／`export` 語義。
+- 錯誤碼（`{code, message, data?}`）：
+  - `NO_FRAME`：尚無可解畫面。`data.reason` 為 `no_idr_yet`（尚未收到 IDR）或 `cache_overflow`
+    （GOP 超過 8 MiB 被丟棄，等下一個 IDR）。
+  - `LIVE_STALE`：`age_ms > 2000`（`LIVE_MAX_AGE_MS=2000`），避免拿停滯舊畫面當即時。
+    `data` 為 `{frame_ms, stream_now_ms, age_ms, max_age_ms}`。
+  - `BUSY`：已有另一條連線的 `live_frame` 正在解碼（單一 live slot；不與 `export`／`snapshot`
+    的 `tasks` 鎖互斥）。
+  - `BAD_PARAMS`：`output` 非絕對路徑／缺欄位／父目錄不存在／指向目錄。
+  - `INTERNAL`：ffmpeg 啟動或解碼失敗等。
+  - `CANCELLED`：解碼途中呼叫端斷線（`on_disconnect`）或 camd 關機（SIGTERM/SIGINT 最多等
+    1 秒收尾）而取消。
+- 實作位置：`bins/camd/src/live.rs`；camipc 方法／錯誤碼在 `crates/camipc/src/proto.rs`；
+  camui 端在 `bins/camui/src/{controller,main,ui}.rs`。
+
 ### 未驗邊界
 
 - 本切片沒有檔案選擇對話框（未引入 dialog crate）：路徑是文字欄＋預設命名。
 - ≤2 秒量測的是 controller 路徑（送出 snapshot → 收到 JPEG → 解碼成 RGBA，headless 可量）；
   egui texture 上傳與實際螢幕繪製未在此環境量測（devbox／CI 無桌面）。
 - Windows／macOS 的視窗與路徑行為未驗；`camui` 只在 Linux + 既有 camipc Unix socket 上驗。
-- 即時預覽（連續串流畫面）是切片 2（k36）；設定頁（沿用／新增 IPC）是切片 3（k37），本切片不做。
-- 截圖／匯出檔案選擇與進度細節以現有 IPC 參數為限，沒有新增 camd 方法或 schema。
+- 即時預覽的 GUI 實窗（按鈕、texture 上傳、螢幕繪製、實際拖曳與即時畫面手感）在
+  devbox／CI 無顯示器環境**未驗**：AC①／②／③ 量的是 controller／headless 路徑與真 camd 的
+  `live_frame`；GUI 與 headless 共用同一個 `CamuiController` 的 `live_frame_to`。
+- 設定頁（保留分鐘數執行期修改）是切片 3（k37），本切片不做。
+- Windows／macOS 的即時預覽未驗；`live_frame` cache 只支援 H.264 路徑（`-f h264`），
+  其他 codec 不在本切片。
+- 截圖／匯出檔案選擇與進度細節以現有 IPC 參數為限；本切片新增的 camd 方法只有 `live_frame`。
 
 ## 權杖紀律
 
