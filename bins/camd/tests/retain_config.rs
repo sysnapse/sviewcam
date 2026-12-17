@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k37：`set_config` 嚴格 5/15、持久化設定檔、重啟與失敗回退（AC③）。
 //!
 //! runtime trim（AC②）在 `retain_runtime.rs`；此檔驗證設定值驗證、原子寫檔、
@@ -19,7 +21,7 @@ fn bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
         if ancestor.file_name().is_some_and(|n| n == "target") {
-            let candidate = ancestor.join("debug").join(name);
+            let candidate = ancestor.join("debug").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return candidate;
             }
@@ -28,7 +30,7 @@ fn bin(name: &str) -> PathBuf {
     }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/debug")
-        .join(name)
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn require_bin(name: &str) -> PathBuf {

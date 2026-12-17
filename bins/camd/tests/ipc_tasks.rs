@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! M3 切片 2 驗收：IPC 長任務（取消／BUSY）、結構化錯誤、snapshot 與 CLI 等價。
 //!
 //! 素材用 `replay --record-dir` 現生（不進 git）。長匯出用 `ac1_six_min`
@@ -25,7 +27,7 @@ fn bin(name: &str) -> PathBuf {
     }
     dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug"));
     for dir in dirs {
-        let candidate = dir.join(name);
+        let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if candidate.is_file() {
             return candidate;
         }

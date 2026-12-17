@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! M3 切片 1 的驗收測試（AC①／②／④／⑤）。
 //!
 //! 全部用**真 process**：`camd` 是受測程式，`camd-replay` 是假相機。測試自己帶
@@ -35,12 +37,12 @@ fn bin(name: &str) -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     dirs.push(manifest.join("../../target/debug"));
     for dir in dirs {
-        let candidate = dir.join(name);
+        let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if candidate.is_file() {
             return candidate;
         }
     }
-    exe.parent().unwrap().join(name)
+    exe.parent().unwrap().join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// 檢查二元檔存在；不存在就大聲失敗並說明怎麼建。

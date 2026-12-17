@@ -250,8 +250,7 @@ fn build_plan(platform: Platform, args: &AutostartArgs) -> Result<Plan, String> 
             let content = TEMPLATE_MACOS
                 .replace("@PROGRAM_ARGUMENTS@", &program_arguments)
                 .replace("@LOG_PATH@", &xml_escape(&log_path.to_string_lossy()));
-            let uid = unsafe { libc::getuid() };
-            let domain = format!("gui/{uid}");
+            let domain = format!("gui/{}", current_uid());
             Ok(Plan {
                 target: target.clone(),
                 extra_dirs: vec![log_path.parent().unwrap().to_path_buf()],
@@ -436,4 +435,15 @@ mod tests {
         assert_eq!(windows_quote("C:\\camd.exe"), "C:\\camd.exe");
         assert_eq!(windows_quote("C:\\a b\\camd.exe"), "\"C:\\a b\\camd.exe\"");
     }
+}
+
+/// macOS launchctl domain 需要 uid；非 Unix 平台這個 arm 不會被執行，回 0 只為編譯通過。
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> u32 {
+    0
 }

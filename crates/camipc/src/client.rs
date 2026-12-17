@@ -1,22 +1,22 @@
 //! 同步客戶端（給 `camctl` 與整合測試用）。伺服端是 tokio，客戶端刻意用 std。
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::proto::{ErrorObj, Response, PROTO_VERSION};
+use crate::transport::{self, Stream};
 
 /// 一條控制連線。每次 [`Client::call`] 用遞增 id，回應對 id。
 pub struct Client {
-    stream: BufReader<UnixStream>,
+    stream: BufReader<Stream>,
     next_id: u64,
 }
 
 impl Client {
     pub fn connect(path: &Path) -> std::io::Result<Self> {
-        let stream = UnixStream::connect(path)?;
+        let stream = transport::connect(path)?;
         Ok(Self {
             stream: BufReader::new(stream),
             next_id: 1,
@@ -94,8 +94,9 @@ impl Client {
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        self.stream.get_mut().write_all(text.as_bytes())?;
-        self.stream.get_mut().flush()
+        let stream = self.stream.get_mut();
+        stream.write_all(text.as_bytes())?;
+        transport::flush_stream(stream)
     }
 
     /// 送原始一行並讀回應（測試壞 JSON／超長行用）。
@@ -109,8 +110,9 @@ impl Client {
         if !text.ends_with('\n') {
             text.push('\n');
         }
-        self.stream.get_mut().write_all(text.as_bytes())?;
-        self.stream.get_mut().flush()
+        let stream = self.stream.get_mut();
+        stream.write_all(text.as_bytes())?;
+        transport::flush_stream(stream)
     }
 
     fn send_line(&mut self, line: &str) -> std::io::Result<Response> {

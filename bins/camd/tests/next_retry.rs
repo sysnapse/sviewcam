@@ -18,7 +18,7 @@ fn bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
         if ancestor.file_name().is_some_and(|n| n == "target") {
-            let candidate = ancestor.join("debug").join(name);
+            let candidate = ancestor.join("debug").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return candidate;
             }
@@ -27,11 +27,11 @@ fn bin(name: &str) -> PathBuf {
     }
     let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/debug")
-        .join(name);
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if candidate.is_file() {
         return candidate;
     }
-    exe.parent().unwrap().join(name)
+    exe.parent().unwrap().join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn require_bin(name: &str) -> PathBuf {
@@ -50,6 +50,24 @@ fn unique_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!("camd-nr-{tag}-{}-{nanos}", std::process::id()))
+}
+
+fn test_socket(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        dir.join("camd.sock")
+    }
+    #[cfg(windows)]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        dir.hash(&mut h);
+        PathBuf::from(format!(
+            r"\\.\pipe\sviewcam-test-{}-{:016x}",
+            std::process::id(),
+            h.finish()
+        ))
+    }
 }
 
 struct Daemon {
@@ -71,8 +89,13 @@ impl Daemon {
             .expect("spawn camd");
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
+            #[cfg(unix)]
             if socket.exists() {
                 std::thread::sleep(Duration::from_millis(100));
+                return Self { child };
+            }
+            #[cfg(windows)]
+            if Client::connect(socket).is_ok() {
                 return Self { child };
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -175,7 +198,7 @@ fn next_retry_counts_down_clears_after_connect_and_works_for_rst() {
     let dir = unique_dir("retry");
     let data = dir.join("data");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir);
     let port = free_port();
     let uri = format!("rtsp://127.0.0.1:{port}/test.264");
     let mut daemon = Daemon::start(&data, &socket, &uri);

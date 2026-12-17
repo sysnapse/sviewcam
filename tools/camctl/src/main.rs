@@ -24,9 +24,32 @@ mod autostart;
 
 static CANCEL_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
+#[cfg(unix)]
 extern "C" fn on_sigint(_: libc::c_int) {
     if let Some(flag) = CANCEL_FLAG.get() {
         flag.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_console_ctrl(_ctrl_type: u32) -> i32 {
+    if let Some(flag) = CANCEL_FLAG.get() {
+        flag.store(true, Ordering::SeqCst);
+    }
+    1
+}
+
+fn install_cancel_handler() {
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
+    }
+    #[cfg(windows)]
+    unsafe {
+        camipc::transport::win::SetConsoleCtrlHandler(
+            Some(on_console_ctrl as unsafe extern "system" fn(u32) -> i32),
+            1,
+        );
     }
 }
 
@@ -111,9 +134,9 @@ struct ExportArgs {
     #[arg(long)]
     force: bool,
 
-    /// ffmpeg 執行檔（預設 PATH 的 ffmpeg）
-    #[arg(long, default_value = "ffmpeg")]
-    ffmpeg: PathBuf,
+    /// ffmpeg 執行檔（未給時依平台解析；Windows 先看 CAMD_ACC_FFMPEG、同目錄 ffmpeg.exe，再找 PATH）
+    #[arg(long)]
+    ffmpeg: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -146,9 +169,9 @@ struct SnapshotArgs {
     #[arg(long)]
     force: bool,
 
-    /// ffmpeg 執行檔（預設 PATH 的 ffmpeg）
-    #[arg(long, default_value = "ffmpeg")]
-    ffmpeg: PathBuf,
+    /// ffmpeg 執行檔（未給時依平台解析；Windows 先看 CAMD_ACC_FFMPEG、同目錄 ffmpeg.exe，再找 PATH）
+    #[arg(long)]
+    ffmpeg: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -188,9 +211,7 @@ struct ListSegmentsArgs {
 fn main() -> ExitCode {
     let flag = Arc::new(AtomicBool::new(false));
     let _ = CANCEL_FLAG.set(flag.clone());
-    unsafe {
-        libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t);
-    }
+    install_cancel_handler();
 
     let cli = Cli::parse();
     match cli.command {
@@ -469,7 +490,7 @@ fn run_export(args: ExportArgs, flag: &Arc<AtomicBool>) -> ExitCode {
         return fail("相對時間超出可表示的範圍");
     };
     let options = ExportOptions {
-        ffmpeg: args.ffmpeg,
+        ffmpeg: camcore::ffmpeg::resolve_ffmpeg(args.ffmpeg.as_deref()),
         force: args.force,
         cancel: Some(flag.clone()),
         progress: None,
@@ -531,7 +552,7 @@ fn run_snapshot(args: SnapshotArgs, flag: &Arc<AtomicBool>) -> ExitCode {
     let request = SnapshotRequest {
         at_ms,
         output: args.output,
-        ffmpeg: args.ffmpeg,
+        ffmpeg: camcore::ffmpeg::resolve_ffmpeg(args.ffmpeg.as_deref()),
         force: args.force,
         cancel: Some(flag.clone()),
     };

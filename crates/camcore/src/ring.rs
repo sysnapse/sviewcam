@@ -738,6 +738,10 @@ mod tests {
 
     /// k30 item 4：`peek_error` 不消費錯誤，多個輪詢者看到同一筆；每次失敗
     /// `error_seq` 單調遞增；`take_error` 只清 error、不動 seq。
+    ///
+    /// 只在 Unix 跑：這裡用「移除還開著 SQLite 索引的資料目錄」觸發寫入失敗，
+    /// 依賴 Unix 可 unlink 開啟中檔案；Windows 無法移除使用中的索引檔。
+    #[cfg(unix)]
     #[test]
     fn error_seq_increments_on_every_failed_write_and_take_error_keeps_seq() {
         let dir = tmp_dir("error-seq");

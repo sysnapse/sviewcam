@@ -9,6 +9,7 @@
 pub mod config;
 pub mod error;
 pub mod export;
+pub mod ffmpeg;
 pub mod index;
 pub mod mkv;
 pub mod recover;

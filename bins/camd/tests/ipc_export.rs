@@ -23,7 +23,7 @@ fn bin(name: &str) -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     dirs.push(manifest.join("../../target/debug"));
     for dir in dirs {
-        let candidate = dir.join(name);
+        let candidate = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if candidate.is_file() {
             return candidate;
         }
@@ -47,6 +47,24 @@ fn unique_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!("k28-{tag}-{}-{nanos}", std::process::id()))
+}
+
+fn test_socket(dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        dir.join("camd.sock")
+    }
+    #[cfg(windows)]
+    {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        dir.hash(&mut h);
+        PathBuf::from(format!(
+            r"\\.\pipe\sviewcam-test-{}-{:016x}",
+            std::process::id(),
+            h.finish()
+        ))
+    }
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -110,8 +128,13 @@ impl Daemon {
     fn wait_socket(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
+            #[cfg(unix)]
             if self.socket.exists() {
                 std::thread::sleep(Duration::from_millis(100));
+                return;
+            }
+            #[cfg(windows)]
+            if camipc::Client::connect(&self.socket).is_ok() {
                 return;
             }
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -253,7 +276,7 @@ fn ipc_export_is_byte_identical_to_cli_export() {
     for case in CASES {
         let dir = root.join(case.name);
         record(case.fixture, &dir);
-        let socket = root.join(format!("{}.sock", case.name));
+        let socket = test_socket(&dir);
         let daemon = Daemon::start(&dir, &socket);
 
         for round in 0..3 {

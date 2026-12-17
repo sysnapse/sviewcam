@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! `camctl status`／`list-segments` 的出口碼契約。
 //!
 //! 這幾條不需要 camd 或 ffmpeg：用一個只回固定 JSON 的假 socket 伺服器覆蓋

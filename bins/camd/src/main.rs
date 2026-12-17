@@ -51,9 +51,9 @@ struct Args {
     #[arg(long, default_value_t = 1440)]
     height: u32,
 
-    /// export／snapshot 用的 ffmpeg（預設 PATH 上的 ffmpeg）
-    #[arg(long, default_value = "ffmpeg")]
-    ffmpeg: PathBuf,
+    /// export／snapshot 用的 ffmpeg（未給時依平台解析：Windows 先看 CAMD_ACC_FFMPEG、同目錄 ffmpeg.exe，再找 PATH）
+    #[arg(long)]
+    ffmpeg: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -85,7 +85,7 @@ fn main() -> ExitCode {
         retention_minutes: args.retain_minutes,
         width: args.width,
         height: args.height,
-        ffmpeg: args.ffmpeg,
+        ffmpeg: camcore::ffmpeg::resolve_ffmpeg(args.ffmpeg.as_deref()),
         config_file: args.config_file,
     };
 

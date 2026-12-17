@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k16 切片 1：短即時連線路徑（真 camd-replay --h264 → 真 camd → camipc）。
 //!
 //! 驗 snapshot 經真實 Unix socket／ffmpeg 回傳並解碼，以及 export 經同一條

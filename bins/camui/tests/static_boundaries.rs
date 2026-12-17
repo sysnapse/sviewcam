@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k16 F1：last_ms 是 exclusive 右端時的 headless 邊界行為。
 //!
 //! 先用真 camd-replay --h264 錄出 4 段真 H.264 素材，SIGTERM 收段後再起一個

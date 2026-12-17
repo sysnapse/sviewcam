@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! k36 AC③：即時預覽的結構化錯誤（NO_FRAME／LIVE_STALE／BAD_PARAMS／INTERNAL／BUSY），
 //! 以及 camd／camui 不 panic、camd 事後仍可服務。
 

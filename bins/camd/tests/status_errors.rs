@@ -1,3 +1,8 @@
+#![cfg(unix)]
+// 此測試以「移除仍被打開的資料目錄、再以檔案佔住路徑」製造持續寫入失敗，
+// 依賴 Unix 可 unlink 開啟中檔案的語義；Windows 上 SQLite 持有索引檔開啟中，
+// 無法以同一方式移除目錄，因此整檔只在 Unix 執行（CP3 文件列出理由）。
+
 //! k30 item 4：`status.recording.last_error` 是非破壞性讀取（多個輪詢者看到同一筆、
 //! 同一 seq），持續失敗時 `last_error_seq` 遞增；`camctl status` 人類輸出也要帶 seq。
 
@@ -15,7 +20,7 @@ fn bin(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
     for ancestor in exe.ancestors() {
         if ancestor.file_name().is_some_and(|n| n == "target") {
-            let candidate = ancestor.join("debug").join(name);
+            let candidate = ancestor.join("debug").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             if candidate.is_file() {
                 return candidate;
             }
@@ -24,11 +29,11 @@ fn bin(name: &str) -> PathBuf {
     }
     let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/debug")
-        .join(name);
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if candidate.is_file() {
         return candidate;
     }
-    exe.parent().unwrap().join(name)
+    exe.parent().unwrap().join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn require_bin(name: &str) -> PathBuf {

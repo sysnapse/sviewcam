@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! `camd --token-file` 的權杖契約（AC④ 的骨架）：
 //! - `--token-file` 與 `--token-env` 不可同時指定（rc=2）；
 //! - 權杖檔不存在／權限過寬（group/other 有 bit）→ rc=2，錯誤訊息不洩內容；

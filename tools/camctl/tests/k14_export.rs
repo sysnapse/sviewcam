@@ -16,7 +16,7 @@ fn replay() -> PathBuf {
     Path::new(camctl())
         .parent()
         .expect("target/debug")
-        .join("replay")
+        .join(format!("replay{}", std::env::consts::EXE_SUFFIX))
 }
 
 fn fixture(name: &str) -> PathBuf {
