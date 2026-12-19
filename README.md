@@ -39,7 +39,8 @@ SVIEW_TOKEN=<32 位數字> cargo run -p probe -- \
 沒有 RTP 時 exit code 1；權杖缺失時 exit 2（不會重試）。
 
 `reconnects` 的定義是「斷流後**成功續流**的重連次數」：本會話至少收到一個 RTP 才計入，
-與 `gaps` 的收口點（RST→本會話首個 RTP）是同一個事件。相機 PLAY 200 之後不送流的會話
+與 `gaps` 的收口點（RST→本會話首個 RTP）是同一個事件。（索引的 `gap_ms` 不同：它從前一段
+最後一個已寫入 NAL 算起，會比 RST→首個 RTP 多出 RST 偵測延遲，例如 5 秒 recv_timeout；見 M1 章節。）相機 PLAY 200 之後不送流的會話
 即使握手全綠也不算續流——它會落入 RST 三類分類（多半是即時拒絕）並計入 `disconnects`，
 而不是被誤記成「已重連成功」。
 
@@ -64,6 +65,8 @@ cargo run -p replay -- --input fixtures/m1/ac1_six_min.jsonl \
 
 - **保留窗**：預設 5 分鐘，上限 15 分鐘（`HARD_MAX_WINDOW_MS`）。要求超過上限時夾住並**輸出一次**警告（`retention.clamped`），不靜默。
 - **重連 gap**：空窗收口時 `NalSink::gap()` 通知 ring——關閉當前段、下一段 `gap_ms > 0`，並**等到 IDR 才開段**（重連後先來 P 幀就繼續等，只記一則 `waiting_idr` 事件），gap 前後絕不串成同一段，段首一定可獨立解碼。
+  前一段的 `t_end` 停在**最後一個已寫入 NAL 的串流時間**（不是 RST 偵測時刻）；`gap_ms` 是從該段尾到空窗收口（本會話首個 RTP）的長度，**包含 RST 偵測延遲**（例如 RTP 靜默逾時 5 秒）與重連退避。`probe`／`rtsp-core` 報告的 `gaps` 仍是 RST→首個 RTP，與索引 `gap_ms` 只有在 RST 即時判定時才相等。
+  因此 `list_segments` 的 `t_start_ms`／`t_end_ms` 與磁碟最後 block、匯出報告一致：snapshot 落在 gap 會 snap 到最近段內（`actual_ms` 誠實回報實際幀），整段請求落在 gap 的 export 會回「範圍內沒有任何段」，不會靜默交出 gap 前的舊畫面。
 - **段首 IDR**：`mkv::scan()` 直接讀檔案第一個 SimpleBlock 的 flags 判定 `first_block_keyframe`，驗收測試用它證明段首可獨立解碼，不靠寫入器自己的欄位。
 - **防呆補記**：相鄰 NAL 相隔超過 250 ms 卻沒收到 gap 事件時，仍關段並記 `implicit_gap` 事件（有記錄的補記，不是靜默）。
 - **合成串流**：fixture 的 `{"type":"synth_stream"}` 在重放時確定性合成 RTP（同一 fixture 每次位元組相同），走既有 `rtp::build` + FU-A 路徑，不需要把 GB 級 base64 塞進 JSONL。
@@ -273,6 +276,7 @@ writer 會繼續嘗試，磁碟恢復後自動續寫，camd 不因此退出。
   `Disconnected` 或 `WaitingForNic`（DNS／網路不可達）。
 - 跨行程時間軸：`camd.timeline` 記住上次寫到的串流時間，重啟後從那裡接續，空窗
   **等到第一個 IDR 才開段**並如實記進 `gap_ms`；不會出現「時間倒退造成的重疊段」。
+  `gap_ms` 從前一段最後一個已寫入 NAL 算到空窗收口（包含 RST 偵測延遲，如 5 秒 recv_timeout）。
 - 開段前的連續多次 gap（例如還沒等到 IDR 又斷一次）**累加**進下一段的 `gap_ms`，原因以
   「；」串接，不會讓後一次空窗覆蓋前一次。
 - 收工（SIGTERM／SIGINT）：先 `finish()` 關閉當前段並記 `finished`，之後拉流執行緒再送來的
