@@ -355,9 +355,14 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
     let pair = rows
         .windows(2)
         .find(|pair| {
-            let prev_start = pair[0]["t_start_ms"].as_u64().unwrap_or(0);
-            let next_start = pair[1]["t_start_ms"].as_u64().unwrap_or(0);
-            next_start.saturating_sub(prev_start) >= 4000
+            let prev_end = pair[0]["t_end_ms"].as_u64().unwrap_or(0);
+            let next = &pair[1];
+            let next_start = next["t_start_ms"].as_u64().unwrap_or(0);
+            // 只認有 gap 的重連段（gap_ms > 0），且段間空窗要涵蓋 RST 逾時 5 秒＋重連；
+            // 不能只看 next_start - prev_start：Windows 上前面正常段有時會長達 4 秒
+            // （例如 2003→6003），會被誤認成被殺那段，後續 gap_ms/snapshot 斷言全錯。
+            next["gap_ms"].as_u64().unwrap_or(0) > 0
+                && next_start.saturating_sub(prev_end) >= 4000
         })
         .unwrap_or_else(|| panic!("找不到 replay 重啟造成的 gap 段對：{rows:?}"));
     let prev = &pair[0];
