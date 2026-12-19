@@ -260,6 +260,54 @@ fn run_headless(socket: &Path, args: &[&str]) -> (i32, Value, String) {
     (code, value, stderr)
 }
 
+/// 用 ffprobe 讀段內所有 video frame 的 pts，換算成相對段首（`format=start_time`）的
+/// 毫秒，回傳「不晚於 `offset_ms` 的最後一幀」的相對偏移。ffmpeg 的 `select=lte(t,..)`
+/// 用的是同一條相對時間軸（實測 MKV 的 frame pts 是絕對值，showinfo 的 `t`/`pts_time`
+/// 已減掉段首）。
+///
+/// 依 ffprobe 的 frame 輸出順序（與 ffmpeg showinfo 的輸出順序一致）取最後一個符合的
+/// frame，而不是 pts 最大值：串流時間由 RTP 抵達順序寫入，含 B-frame 時解碼輸出順序
+/// 的 pts 不一定遞增（實測尾段 pts 4.600 → 4.560 → 4.521），ffmpeg `-update 1` 留下的
+/// 是最後輸出的 frame，`showinfo` 最後一行也是它。
+fn ffprobe_last_frame_offset_ms(path: &Path, offset_ms: u64) -> u64 {
+    let output = Command::new(ffprobe_bin())
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "format=start_time:frame=pts_time",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .expect("跑 ffprobe 讀 frame pts");
+    assert!(output.status.success(), "ffprobe frame pts 失敗：{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut start_secs: Option<f64> = None;
+    let mut pts_secs: Vec<f64> = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("start_time=") {
+            start_secs = v.trim().parse().ok();
+        } else if let Some(v) = line.strip_prefix("pts_time=") {
+            if let Ok(pts) = v.trim().parse::<f64>() {
+                pts_secs.push(pts);
+            }
+        }
+    }
+    let start_secs = start_secs.expect("ffprobe 沒有 format.start_time");
+    pts_secs
+        .iter()
+        .filter_map(|pts| {
+            let rel = ((pts - start_secs) * 1000.0).round();
+            (rel >= 0.0 && rel <= offset_ms as f64).then_some(rel as u64)
+        })
+        .last()
+        .unwrap_or_else(|| panic!("ffprobe 找不到相對段首 ≤ {offset_ms} ms 的 frame：{text}"))
+}
+
 fn ffprobe_duration_ms(path: &Path) -> u64 {
     let output = Command::new(ffprobe_bin())
         .args([
@@ -368,8 +416,8 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
     );
 
     // snapshot 落在 gap 的中點：必須 snap 到前一 available 段內（exclusive t_end 的
-    // t_end-1）、actual_ms 與 snap 後 at_ms 只差一兩幀；不能像修正前那樣靜默回舊畫面
-    // 還回 ok:true。
+    // t_end-1），且落點就是 ffprobe 讀到的「不晚於 offset 的最後一幀」；不能像修正前
+    // 那樣靜默回舊畫面還回 ok:true。
     let out_dir = dir.join("out");
     // 取 gap 內靠前一 available 段一點的點（中點在 gap 為偶數時離 next_start 會近 1 ms）。
     let gap_mid = prev_end + (gap - 1) / 2;
@@ -393,9 +441,21 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
         prev_end - 1,
         "請求 gap 中點 {gap_mid} 應 snap 到前一段 exclusive t_end 的前一點（{prev_end} - 1），不是留在 gap 內\n{value}"
     );
+    // 期望值不可用「幀距 40ms」推算：串流時間是 host 抵達時鐘，Windows runner 上幀
+    // 抵達 jitter 可達 100ms 以上（<250ms 不觸發 implicit gap），段尾最後兩幀的間隔
+    // 可能遠大於 40ms。改由 ffprobe 讀該段 frame pts 當獨立來源，算出 snapshot 應選到
+    // 的那一幀（相對段首 ≤ offset 的最大 pts）。
+    let offset_ms = snap_at - prev_start;
+    let expected_actual =
+        prev_start + ffprobe_last_frame_offset_ms(&data.join(prev_name), offset_ms);
     assert!(
-        actual <= snap_at && snap_at - actual <= 80,
-        "actual_ms 應與 snap 後 at_ms 相差不超過兩幀：at_ms={snap_at}，actual_ms={actual}"
+        actual <= snap_at,
+        "actual_ms 不得晚於 snap 後 at_ms：at_ms={snap_at}，actual_ms={actual}"
+    );
+    let diff = actual.abs_diff(expected_actual);
+    assert!(
+        diff <= 2,
+        "actual_ms 應等於 ffprobe frame pts 推出的幀（±2ms）：expected={expected_actual}，actual={actual}，at_ms={snap_at}，offset={offset_ms}（{prev:?}）"
     );
 
     // 匯出：有效範圍（只含被殺那段）的 report t_start/t_end 要與實際檔長一致。
