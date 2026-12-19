@@ -121,6 +121,13 @@ fn generate_h264(dir: &Path, seconds: u32) -> PathBuf {
             &seconds.to_string(),
             "-c:v",
             "libx264",
+            // 測試用的 H.264 不要 B-frame：camd 依 RTP 抵達順序寫 block，帶 B-frame 時
+            // 解碼輸出的 pts 會非單調（例：0.52 → 0.559 → 0.52），snapshot 的
+            // `-update 1` 在 Windows 的 ffmpeg 會直接報 `Invalid pts (2) <= last (3)`
+            // 而失敗（Linux build 可能吞掉）；這條測試要驗的是 gap 與 snapshot 選幀，
+            // 不是 B-frame 重排。
+            "-bf",
+            "0",
             "-g",
             "50",
             "-keyint_min",
