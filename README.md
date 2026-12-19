@@ -65,7 +65,7 @@ cargo run -p replay -- --input fixtures/m1/ac1_six_min.jsonl \
 
 - **保留窗**：預設 5 分鐘，上限 15 分鐘（`HARD_MAX_WINDOW_MS`）。要求超過上限時夾住並**輸出一次**警告（`retention.clamped`），不靜默。
 - **重連 gap**：空窗收口時 `NalSink::gap()` 通知 ring——關閉當前段、下一段 `gap_ms > 0`，並**等到 IDR 才開段**（重連後先來 P 幀就繼續等，只記一則 `waiting_idr` 事件），gap 前後絕不串成同一段，段首一定可獨立解碼。
-  前一段的 `t_end` 停在**最後一個已寫入 NAL 的串流時間**（不是 RST 偵測時刻）；`gap_ms` 是從該段尾到空窗收口（本會話首個 RTP）的長度，**包含 RST 偵測延遲**（例如 RTP 靜默逾時 5 秒）與重連退避。`probe`／`rtsp-core` 報告的 `gaps` 仍是 RST→首個 RTP，與索引 `gap_ms` 只有在 RST 即時判定時才相等。
+  前一段的 `t_end` 停在**最後一個已寫入 NAL 的串流時間**（不是 RST 偵測時刻）；`gap_ms` 是從該段尾到空窗收口（本會話首個 RTP）的長度，**包含 RST 偵測延遲**（例如 RTP 靜默逾時 5 秒）與重連退避。`probe`／`rtsp-core` 報告的 `gaps` 仍是 RST→首個 RTP，與索引 `gap_ms` 只有在 RST 即時判定時才相等。空窗收口的第一個 RTP 若不是 IDR，下一段會再等到後續 IDR 才開段，因此 `next.t_start_ms - prev.t_end_ms` 可能比 `gap_ms` 多出一段等待（最多一個 GOP）。
   因此 `list_segments` 的 `t_start_ms`／`t_end_ms` 與磁碟最後 block、匯出報告一致：snapshot 落在 gap 會 snap 到最近段內（`actual_ms` 誠實回報實際幀），整段請求落在 gap 的 export 會回「範圍內沒有任何段」，不會靜默交出 gap 前的舊畫面。
 - **段首 IDR**：`mkv::scan()` 直接讀檔案第一個 SimpleBlock 的 flags 判定 `first_block_keyframe`，驗收測試用它證明段首可獨立解碼，不靠寫入器自己的欄位。
 - **防呆補記**：相鄰 NAL 相隔超過 250 ms 卻沒收到 gap 事件時，仍關段並記 `implicit_gap` 事件（有記錄的補記，不是靜默）。

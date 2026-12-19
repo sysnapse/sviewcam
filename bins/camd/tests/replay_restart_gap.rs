@@ -340,11 +340,12 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
         "gap_ms 必須包含 RST 逾時偵測的延遲（~5 秒），不能只有 RST→重連的 1 秒：gap_ms={gap_ms}，gap={gap}，rows={rows:?}"
     );
     // ring 的 gap_ms 是「最後寫入 block → 空窗收口（首個 RTP）」；下一段 t_start 是首個
-    // IDR，所以 t_start - prev.t_end 最多再晚一個 IDR 等待（此處 replay 從 IDR 起播，
-    // 差不超過一幀）。既有 acceptance 的 camd 重啟路徑在 IDR 才收口，等式成立。
+    // IDR。重連後第一個 RTP 可能是 P 幀（replay 從 GOP 中間開始播），所以要再等後續 IDR
+    // 才開段；t_start - prev.t_end 會比 gap_ms 多出這段等待，最多一個 GOP（此 fixture 2 秒）。
+    // 既有 acceptance 的 camd 重啟路徑在 IDR 才收口，等式成立。
     assert!(
-        gap_ms <= gap && gap - gap_ms <= 41,
-        "gap_ms（{gap_ms}）應等於 prev.t_end→next.t_start（{gap}）扣除首 RTP→首 IDR 的一幀內等待：{rows:?}"
+        gap_ms <= gap && gap - gap_ms <= 2041,
+        "gap_ms（{gap_ms}）應涵蓋 prev.t_end→首個 RTP，剩下的首 RTP→首 IDR 等待不得超過一個 2 秒 GOP（加一幀容差）：gap={gap}，rows={rows:?}"
     );
 
 
@@ -370,7 +371,8 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
     // t_end-1）、actual_ms 與 snap 後 at_ms 只差一兩幀；不能像修正前那樣靜默回舊畫面
     // 還回 ok:true。
     let out_dir = dir.join("out");
-    let gap_mid = prev_end + gap / 2;
+    // 取 gap 內靠前一 available 段一點的點（中點在 gap 為偶數時離 next_start 會近 1 ms）。
+    let gap_mid = prev_end + (gap - 1) / 2;
     let gap_mid_arg = gap_mid.to_string();
     let (code, value, stderr) = run_headless(
         &socket,
