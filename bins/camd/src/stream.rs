@@ -66,10 +66,15 @@ pub(crate) async fn run(uri: String, token: String, shared: Arc<Shared>) {
             shared: Arc::clone(&shared),
             restart_prev_end: None,
             restart_gap_reported: false,
+            last_at_ms: None,
+            awaiting_idr: true,
         };
         let mut on_event = |event: Event| apply_event(&shared, event);
         shared.live.clear();
         let _report = run_session(&factory, &cfg, &clock, &mut sink, &mut on_event).await;
+        // run_session 結束（收工／串流停止）：舊 session 的最後 NAL 時間不可帶進下一次。
+        sink.last_at_ms = None;
+        sink.awaiting_idr = true;
         shared.live.clear();
 
         set_camera(&shared, |camera| {
@@ -143,6 +148,15 @@ struct RecordingSink {
     /// 重啟前索引的最後時間；在第一個 IDR 時用來回報空窗。
     restart_prev_end: Option<u64>,
     restart_gap_reported: bool,
+    /// 最後一個「已寫進 ring」的 NAL 的串流時間（已映射到跨行程時間軸）。
+    /// 空窗起點取這裡，不要拿 RST 偵測時刻回推——`NalSink::gap` 的 `gap_ms` 是
+    /// RST→首個 RTP，而 RST 可能是 RTP 靜默逾時 5 秒才判定的，直接傳給 ring 會把
+    /// 這 5 秒算進前一段的 `t_end`（k39）。`None` 代表還沒有寫入任何 NAL。
+    last_at_ms: Option<u64>,
+    /// ring 目前是否在等 IDR（segment 關閉後、或 seed 尚無任何段）：這時的 P 幀不進
+    /// writer，不能拿來當「最後寫入 NAL」。否則連續兩次 gap 會從被丟棄的 P 幀起算，
+    /// 少算第一段空窗尾端到該 P 幀的時間。
+    awaiting_idr: bool,
 }
 
 impl NalSink for RecordingSink {
@@ -182,7 +196,24 @@ impl NalSink for RecordingSink {
                     self.restart_gap_reported = true;
                 }
             }
+            // ring 內部的防呆：距最後寫入 NAL 超過 250 ms 會自己關段並等 IDR（implicit gap）。
+            // 這裡同步它的等待狀態，才不會把隨後被丟棄的 P 幀記成已寫入。
+            if !self.awaiting_idr {
+                if let Some(last) = self.last_at_ms {
+                    if at_ms.saturating_sub(last) > 250 {
+                        self.awaiting_idr = true;
+                    }
+                }
+            }
             ring.nal_at(nal, at_ms);
+            // 與 ring 的 last_ms 同步：SPS/PPS/AUD/SEI 不進 writer；等 IDR 時只有 keyframe
+            // 會被 ring 開段寫入。
+            let body = rtsp_core::rtp::strip_leading_start_code(nal);
+            let media = !matches!(rtsp_core::rtp::nal_type(body), 6 | 7 | 8 | 9);
+            if media && (!self.awaiting_idr || keyframe) {
+                self.awaiting_idr = false;
+                self.last_at_ms = Some(at_ms);
+            }
         }
     }
 
@@ -192,9 +223,21 @@ impl NalSink for RecordingSink {
             Ok(mut timeline) => timeline.map(at_ms).0,
             Err(_) => return,
         };
+        // ring 的合約是「段尾停在空窗起點＝最後一個寫入的 NAL」。rtsp-core 的 gap_ms 是
+        // RST→首個 RTP；RST 若由 recv_timeout（5 秒）判定，RST 時刻遠晚於最後一個 NAL，
+        // 直接沿用會讓前一段 t_end 多出偵測延遲。這裡改用映射後的最後 NAL 時間當起點；
+        // 還沒有任何已寫入 NAL 時才退回 rtsp-core 量到的 gap_ms。
+        let gap_ms = match self.last_at_ms {
+            Some(last) if at_ms > last => at_ms - last,
+            _ => gap_ms,
+        };
         if let Ok(mut ring) = self.shared.ring.lock() {
             ring.gap(at_ms, gap_ms, reason);
         }
+        // 連續多次 gap（尚未等到 IDR 又斷）時，下一次要從這次收口時刻往後算，
+        // 才不會把整段空窗重複累加。
+        self.last_at_ms = Some(at_ms);
+        self.awaiting_idr = true;
         set_camera(&self.shared, |camera| {
             camera.state = CameraState::Disconnected;
             camera.last_error = Some(format!("空窗 {gap_ms} ms：{reason}"));
