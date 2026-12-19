@@ -366,14 +366,17 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
         "索引 gap_ms 與 list_segments 一致"
     );
 
-    // snapshot 落在 gap 的中點：必須 snap 到可用段內、actual_ms 與 snap 後 at_ms 只差
-    // 一兩幀；不能像修正前那樣把請求 6000 靜默換成 4521（相差 1.5 秒）還回 ok:true。
+    // snapshot 落在 gap 的中點：必須 snap 到前一 available 段內（exclusive t_end 的
+    // t_end-1）、actual_ms 與 snap 後 at_ms 只差一兩幀；不能像修正前那樣靜默回舊畫面
+    // 還回 ok:true。
     let out_dir = dir.join("out");
+    let gap_mid = prev_end + gap / 2;
+    let gap_mid_arg = gap_mid.to_string();
     let (code, value, stderr) = run_headless(
         &socket,
         &[
             "--at-ms",
-            "6000",
+            &gap_mid_arg,
             "--output-dir",
             out_dir.to_str().unwrap(),
             "--force",
@@ -383,9 +386,10 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
     assert_eq!(value["ok"], true);
     let snap_at = value["snapshot"]["at_ms"].as_u64().expect("snapshot.at_ms");
     let actual = value["snapshot"]["actual_ms"].as_u64().expect("snapshot.actual_ms");
-    assert!(
-        snap_at < 6000 && 6000 - snap_at <= 1500,
-        "請求 gap 中點 6000 應 snap 到最近的段邊緣：at_ms={snap_at}\n{value}"
+    assert_eq!(
+        snap_at,
+        prev_end - 1,
+        "請求 gap 中點 {gap_mid} 應 snap 到前一段 exclusive t_end 的前一點（{prev_end} - 1），不是留在 gap 內\n{value}"
     );
     assert!(
         actual <= snap_at && snap_at - actual <= 80,
@@ -394,14 +398,16 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
 
     // 匯出：有效範圍（只含被殺那段）的 report t_start/t_end 要與實際檔長一致。
     let export_path = out_dir.join("valid.mp4");
+    let from_arg = prev_start.to_string();
+    let to_arg = prev_end.to_string();
     let (code, value, stderr) = run_headless(
         &socket,
         &[
             "--export",
             "--from-ms",
-            "4001",
+            &from_arg,
             "--to-ms",
-            "5000",
+            &to_arg,
             "--output",
             export_path.to_str().unwrap(),
             "--force",
@@ -420,16 +426,19 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
         "report span（{span} ms）應與實際檔長（{duration} ms）相差不超過一幀"
     );
 
-    // 匯出範圍整段落在 gap：應回報沒有可匯出的段，不能像修正前一樣交出 4 秒前的畫面。
+    // 匯出範圍整段落在 gap：應回報沒有可匯出的段，不能像修正前一樣交出舊畫面。
+    assert!(gap >= 2, "gap 至少要 2 ms 才測得到純 gap 範圍：gap={gap}");
     let gap_export = out_dir.join("gap.mp4");
+    let gap_from = (prev_end + 1).to_string();
+    let gap_to = (next_start - 1).to_string();
     let (code, value, stderr) = run_headless(
         &socket,
         &[
             "--export",
             "--from-ms",
-            "5000",
+            &gap_from,
             "--to-ms",
-            "9500",
+            &gap_to,
             "--output",
             gap_export.to_str().unwrap(),
             "--force",
