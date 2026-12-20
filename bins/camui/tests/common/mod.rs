@@ -72,6 +72,28 @@ pub fn generate_h264(dir: &Path, seconds: u32) -> PathBuf {
     out
 }
 
+#[cfg(windows)]
+fn resolve_program_on_windows(program: &Path) -> PathBuf {
+    if program.is_absolute() || program.components().count() > 1 {
+        return program.to_path_buf();
+    }
+    let name = if program.extension().is_some() {
+        program.to_string_lossy().into_owned()
+    } else {
+        format!("{}.exe", program.to_string_lossy())
+    };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    // 找不到就原樣回傳（測試會拿到 spawn 失敗，不會遞迴）。
+    program.to_path_buf()
+}
+
 /// 慢速 ffmpeg 包裝（檔名就叫 ffmpeg）：讓 live_frame 穩定停留約 1 秒。
 /// Unix 用 shell script；Windows 以 rustc 編一個 test-only wrapper（不新增 crate）。
 pub fn slow_ffmpeg(dir: &Path) -> PathBuf {
@@ -93,6 +115,10 @@ pub fn slow_ffmpeg(dir: &Path) -> PathBuf {
     {
         let path = bin_dir.join("ffmpeg.exe");
         let src = dir.join("slow_ffmpeg.rs");
+        // Windows 的 CreateProcess 會先找執行檔所在目錄，包裝檔本身就叫 ffmpeg.exe；
+        // 若只寫 "ffmpeg" 會遞迴叫回自己（每個子程序再 sleep 1 秒、永不結束）。
+        // 所以先把真正的 ffmpeg.exe 解析成絕對路徑再寫進包裝程式。
+        let real = resolve_program_on_windows(&real);
         let real_lit = format!("{:?}", real.to_string_lossy());
         fs::write(
             &src,
@@ -172,6 +198,7 @@ pub fn temp_leftovers(dir: &Path) -> Vec<String> {
 pub fn test_socket(dir: &Path, name: &str) -> PathBuf {
     #[cfg(windows)]
     {
+        let _ = dir;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
