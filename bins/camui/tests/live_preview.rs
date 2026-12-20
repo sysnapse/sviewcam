@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! k36 AC①：camui 即時預覽（真 camd＋`camd-replay --h264` 實時送流，非虛擬時鐘）。
 //!
 //! 10 秒內至少 8 幀、相鄰更新間隔中位數 ≤1000 ms、每幀 age_ms ≤2000 ms
@@ -18,7 +16,7 @@ fn live_preview_updates_within_two_seconds_for_ten_seconds() {
     let h264 = generate_h264(&dir, 6);
     let replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let mut daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg_bin());
 
     // 先等串流真的開始錄（避免開頭 NO_FRAME 讓 headless 立即失敗）。

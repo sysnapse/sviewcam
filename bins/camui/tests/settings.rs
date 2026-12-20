@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! k37：camui headless `--set-retain`（AC①）。
 //!
 //! 不要求 timeline 非空；合法 5/15 更新 camd 設定，非法值在 camui 擋下不送 IPC。
@@ -8,12 +6,12 @@ mod common;
 
 use std::path::PathBuf;
 
-use common::{unique_dir, Daemon};
+use common::{test_socket, unique_dir, Daemon};
 use serde_json::{json, Value};
 
 fn start_daemon(dir: &std::path::Path) -> (Daemon, PathBuf) {
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let config_file = dir.join("config.json");
     let daemon = Daemon::start_with_config(
         &data,

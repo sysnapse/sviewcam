@@ -1,9 +1,9 @@
-#![cfg(unix)]
-
 //! k37：`set_config` 嚴格 5/15、持久化設定檔、重啟與失敗回退（AC③）。
 //!
 //! runtime trim（AC②）在 `retain_runtime.rs`；此檔驗證設定值驗證、原子寫檔、
 //! CLI > 設定檔 > 預設優先序、壞檔回退與寫檔失敗時記憶體／ring 不變。
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -80,6 +80,7 @@ impl Daemon {
         if let Some(minutes) = cli_retain_minutes {
             cmd.arg("--retain-minutes").arg(minutes.to_string());
         }
+        support::new_process_group(&mut cmd);
         let child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::from(log))
@@ -115,7 +116,9 @@ impl Daemon {
             .arg("--uri")
             .arg("rtsp://127.0.0.1:1/nothing.264")
             .env_remove("HOME")
-            .env_remove("XDG_CONFIG_HOME");
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("APPDATA");
+        support::new_process_group(&mut cmd);
         let child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::from(log))
@@ -139,9 +142,7 @@ impl Daemon {
     }
 
     fn stop_graceful(mut self) {
-        unsafe {
-            libc::kill(self.child.id() as i32, libc::SIGTERM);
-        }
+        support::send_graceful_exit(self.child.id());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.child.try_wait() {
@@ -186,7 +187,7 @@ fn config_view(socket: &Path) -> Value {
 fn invalid_retain_values_rejected_without_change() {
     let dir = unique_dir("invalid");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
     let config_file = dir.join("config.json");
     let _daemon = Daemon::start(&dir, &socket, &config_file);
 
@@ -238,7 +239,7 @@ fn invalid_retain_values_rejected_without_change() {
 fn valid_set_config_updates_status_and_writes_config() {
     let dir = unique_dir("valid");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
     let config_file = dir.join("config.json");
     let _daemon = Daemon::start(&dir, &socket, &config_file);
 
@@ -292,7 +293,7 @@ fn restart_reads_persisted_value_and_cli_wins() {
     let config_file = dir.join("config.json");
 
     // 第一次啟動：預設 5，執行期改成 15 即寫檔。
-    let socket1 = dir.join("camd1.sock");
+    let socket1 = support::test_socket(&dir, "camd1");
     let d1 = Daemon::start(&dir, &socket1, &config_file);
     let before = config_view(&socket1);
     assert_eq!(before["retain_minutes"], 5, "{before}");
@@ -304,7 +305,7 @@ fn restart_reads_persisted_value_and_cli_wins() {
     assert_eq!(on_disk, json!({"version": 1, "retain_minutes": 15}));
 
     // 不帶 CLI 重啟：讀回持久化 15。
-    let socket2 = dir.join("camd2.sock");
+    let socket2 = support::test_socket(&dir, "camd2");
     let d2 = Daemon::start(&dir, &socket2, &config_file);
     let st2 = status(&socket2);
     let cfg2 = &st2["config"];
@@ -316,7 +317,7 @@ fn restart_reads_persisted_value_and_cli_wins() {
     d2.stop_graceful();
 
     // 帶 CLI --retain-minutes 5 重啟：CLI 優先，且不改寫設定檔。
-    let socket3 = dir.join("camd3.sock");
+    let socket3 = support::test_socket(&dir, "camd3");
     let d3 = Daemon::start_with_retain(&dir, &socket3, &config_file, Some(5));
     let st3 = status(&socket3);
     let cfg3 = &st3["config"];
@@ -338,7 +339,7 @@ fn restart_reads_persisted_value_and_cli_wins() {
     d3.stop_graceful();
 
     // 再不帶 CLI 重啟：讀到剛才執行期寫入的 15。
-    let socket4 = dir.join("camd4.sock");
+    let socket4 = support::test_socket(&dir, "camd4");
     let d4 = Daemon::start(&dir, &socket4, &config_file);
     assert_eq!(config_view(&socket4)["retain_minutes"], 15);
     assert_eq!(config_view(&socket4)["source"], "persisted");
@@ -348,7 +349,7 @@ fn restart_reads_persisted_value_and_cli_wins() {
     let dir2 = unique_dir("default");
     std::fs::create_dir_all(&dir2).unwrap();
     let cf2 = dir2.join("config.json");
-    let socket5 = dir2.join("camd.sock");
+    let socket5 = support::test_socket(&dir2, "camd");
     let d5 = Daemon::start(&dir2, &socket5, &cf2);
     let st5 = status(&socket5);
     assert_eq!(st5["config"]["retain_minutes"], 5, "{st5}");
@@ -373,7 +374,7 @@ fn corrupt_or_invalid_config_falls_back_with_warning_and_keeps_file() {
         std::fs::create_dir_all(&dir).unwrap();
         let config_file = dir.join("config.json");
         std::fs::write(&config_file, body).unwrap();
-        let socket = dir.join("camd.sock");
+        let socket = support::test_socket(&dir, "camd");
         let mut daemon = Daemon::start(&dir, &socket, &config_file);
         let cfg = config_view(&socket);
         assert_eq!(cfg["retain_minutes"], 5, "{tag}: {cfg}");
@@ -403,7 +404,7 @@ fn write_failure_returns_internal_and_leaves_memory_and_ring_unchanged() {
     std::fs::write(&blocker, "not a dir").unwrap();
     // 父目錄是檔案 → 建立目錄／寫入必失敗（root 也一樣）。
     let config_file = blocker.join("config.json");
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
     let mut daemon = Daemon::start(&dir, &socket, &config_file);
 
     let before = config_view(&socket);
@@ -437,7 +438,7 @@ fn write_failure_returns_internal_and_leaves_memory_and_ring_unchanged() {
 fn strict_single_key_and_boundary_values_rejected_without_file_change() {
     let dir = unique_dir("strict");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
     let config_file = dir.join("config.json");
     let _daemon = Daemon::start(&dir, &socket, &config_file);
 
@@ -490,7 +491,7 @@ fn strict_single_key_and_boundary_values_rejected_without_file_change() {
 fn no_config_path_keeps_runtime_value_with_persisted_false() {
     let dir = unique_dir("noconfig");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
     let _daemon = Daemon::start_without_config_file(&dir, &socket);
 
     let before = config_view(&socket);
@@ -520,7 +521,7 @@ fn no_config_path_keeps_runtime_value_with_persisted_false() {
 fn concurrent_set_config_serializes_file_and_memory() {
     let dir = unique_dir("concurrent");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
     let config_file = dir.join("config.json");
     let _daemon = Daemon::start(&dir, &socket, &config_file);
 
