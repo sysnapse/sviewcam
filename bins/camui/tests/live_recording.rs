@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! k36 AC②：預覽開著時錄影不受影響；SIGTERM 退出後 camd 存活、無 ffmpeg 殘留、
 //! 無 `.k36-*` 暫存、之後仍能匯出。
 
@@ -10,25 +8,9 @@ use common::*;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// 慢速 ffmpeg 包裝（檔名就叫 ffmpeg，讓 child comm 仍是 ffmpeg）：用來穩定抓到
-/// live_frame 正在解碼的時刻送 SIGTERM。
-fn slow_ffmpeg(dir: &Path) -> std::path::PathBuf {
-    let real = ffmpeg_bin();
-    let bin_dir = dir.join("slowbin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let path = bin_dir.join("ffmpeg");
-    let script = format!("#!/bin/sh\nsleep 1\nexec \"{}\" \"$@\"\n", real.display());
-    fs::write(&path, script).unwrap();
-    let mut perms = fs::metadata(&path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).unwrap();
-    path
-}
 
 fn gap_events(index: &SegmentIndex) -> usize {
     index.count_events("gap").unwrap() + index.count_events("implicit_gap").unwrap()
@@ -74,7 +56,7 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
     let h264 = generate_h264(&dir, 6);
     let replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let ffmpeg = slow_ffmpeg(&dir);
     let mut daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg);
 
@@ -84,17 +66,17 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
 
     let out_dir = dir.join("out");
     fs::create_dir_all(&out_dir).unwrap();
-    let mut child = Command::new(require_bin("camui"))
-        .arg("--headless")
+    let mut cmd = Command::new(require_bin("camui"));
+    cmd.arg("--headless")
         .arg("--socket")
         .arg(&socket)
         .arg("--output-dir")
         .arg(&out_dir)
         .args(["--live-ms", "30000"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn camui --headless --live-ms");
+        .stderr(Stdio::piped());
+    new_process_group(&mut cmd);
+    let mut child = cmd.spawn().expect("spawn camui --headless --live-ms");
 
     // 預覽確實開著（camd 底下正在跑 ffmpeg 解 live_frame），錄影的段數仍續增。
     let saw_ffmpeg = wait_until(Duration::from_secs(5), || {
@@ -108,10 +90,9 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
     });
     assert!(saw_ffmpeg_again, "等下一幀時應再次看到 ffmpeg 子程序");
 
-    // 在 ffmpeg 解碼途中 SIGTERM camui：camd 依連線 EOF 取消 live_frame。
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
+    // 在 ffmpeg 解碼途中終止 camui（Unix SIGTERM；Windows CTRL_BREAK 到新 process group）：
+    // camd 依連線 EOF 取消 live_frame。
+    send_graceful_exit(child.id());
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(Some(_)) = child.try_wait() {

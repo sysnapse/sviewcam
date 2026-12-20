@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! k16 切片 1：camui（headless）退出後 camd 繼續錄影。
 //!
 //! 真 camd-replay --h264 餵真 camd；中途開 camui headless 截圖後退出，斷言
@@ -19,7 +17,7 @@ fn camui_headless_exit_leaves_camd_recording_and_segments_playable() {
     let h264 = generate_h264(&dir, 4);
     let replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let mut daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg_bin());
 
     let before = wait_segments(&socket, 2, Duration::from_secs(15));

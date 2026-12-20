@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! k16 切片 1：短即時連線路徑（真 camd-replay --h264 → 真 camd → camipc）。
 //!
 //! 驗 snapshot 經真實 Unix socket／ffmpeg 回傳並解碼，以及 export 經同一條
@@ -19,7 +17,7 @@ fn live_snapshot_export_and_structured_error_over_real_ipc() {
     let h264 = generate_h264(&dir, 6);
     let replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let mut daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg_bin());
 
     wait_segments(&socket, 2, Duration::from_secs(15));
@@ -116,7 +114,7 @@ fn gui_loaded_initial_selection_snapshot_succeeds() {
     let h264 = generate_h264(&dir, 6);
     let replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg_bin());
 
     wait_segments(&socket, 2, Duration::from_secs(15));

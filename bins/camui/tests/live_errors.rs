@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! k36 AC③：即時預覽的結構化錯誤（NO_FRAME／LIVE_STALE／BAD_PARAMS／INTERNAL／BUSY），
 //! 以及 camd／camui 不 panic、camd 事後仍可服務。
 
@@ -9,7 +7,6 @@ use camipc::Client;
 use common::*;
 use serde_json::{json, Value};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -48,7 +45,7 @@ fn wait_for_live_ok(socket: &Path, out_dir: &Path) {
 fn no_frame_no_idr_yet_and_bad_params() {
     let dir = unique_dir("liveerr-noframe");
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let out_dir = dir.join("out");
     let mut daemon = Daemon::start(
         &data,
@@ -107,9 +104,9 @@ fn no_frame_no_idr_yet_and_bad_params() {
 fn live_stale_after_stream_stops() {
     let dir = unique_dir("liveerr-stale");
     let h264 = generate_h264(&dir, 6);
-    let replay = ReplayServer::start(&h264, &dir);
+    let mut replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let out_dir = dir.join("out");
     let mut daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg_bin());
     wait_segments(&socket, 1, Duration::from_secs(15));
@@ -118,9 +115,7 @@ fn live_stale_after_stream_stops() {
     wait_for_live_ok(&socket, &out_dir);
     // 直接殺掉 replay：UDP 不再送流，但 camd 的 recv_timeout 是 5 秒，
     // 2.2 秒時 cache 還在、age 已超過 2000 ms → LIVE_STALE。
-    unsafe {
-        libc::kill(replay.pid() as i32, libc::SIGKILL);
-    }
+    replay.kill_now();
     std::thread::sleep(Duration::from_millis(2200));
 
     let (code, stdout, stderr) = run_camui_headless(&socket, &out_dir, ["--live-ms", "500"]);
@@ -153,10 +148,10 @@ fn internal_error_when_ffmpeg_missing() {
     let h264 = generate_h264(&dir, 6);
     let replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let out_dir = dir.join("out");
-    let missing_ffmpeg = Path::new("/nonexistent/ffmpeg");
-    let mut daemon = Daemon::start(&data, &socket, &replay.uri, missing_ffmpeg);
+    let missing_ffmpeg = dir.join("no-such-bin").join("ffmpeg");
+    let mut daemon = Daemon::start(&data, &socket, &replay.uri, &missing_ffmpeg);
     wait_segments(&socket, 1, Duration::from_secs(15));
 
     let (code, stdout, stderr) = run_camui_headless(&socket, &out_dir, ["--live-ms", "500"]);
@@ -185,23 +180,12 @@ fn concurrent_live_frame_returns_busy() {
     let h264 = generate_h264(&dir, 6);
     let replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let out_dir = dir.join("out");
     fs::create_dir_all(&out_dir).unwrap();
 
     // 慢速 ffmpeg 包裝（檔名 ffmpeg）：讓第一個 live_frame 佔住 live slot 約 1 秒。
-    let real = ffmpeg_bin();
-    let bin_dir = dir.join("slowbin");
-    fs::create_dir_all(&bin_dir).unwrap();
-    let wrapper = bin_dir.join("ffmpeg");
-    fs::write(
-        &wrapper,
-        format!("#!/bin/sh\nsleep 1\nexec \"{}\" \"$@\"\n", real.display()),
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&wrapper, perms).unwrap();
+    let wrapper = slow_ffmpeg(&dir);
 
     let mut daemon = Daemon::start(&data, &socket, &replay.uri, &wrapper);
     wait_segments(&socket, 1, Duration::from_secs(15));

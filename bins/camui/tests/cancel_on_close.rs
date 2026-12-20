@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! k16 切片 1：匯出中關閉 camui（SIGTERM／行程退出）或按取消（cancel 請求）。
 //!
 //! 用 `ac1_six_min.jsonl` 經 `replay --record-dir` 快速寫出約 200 秒素材，
@@ -144,12 +142,14 @@ fn assert_service_recovers(socket: &Path, camd_pid: u32, out_dir: &Path, last_ms
     assert!(next.is_file(), "下一個匯出檔應存在");
 }
 
+// camui 在 Windows 未註冊 SetConsoleCtrlHandler（沒有 graceful 關窗路徑），此測試限 Unix。
+#[cfg(unix)]
 #[test]
 fn sigterm_of_camui_cancels_export_via_connection_eof() {
     let dir = unique_dir("sigterm");
     let data = dir.join("data");
     record_fixture(&fixture("ac1_six_min.jsonl"), &data);
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let mut daemon = Daemon::start(
         &data,
         &socket,
@@ -196,7 +196,7 @@ fn cancel_request_cancels_running_export_and_daemon_stays_alive() {
     let dir = unique_dir("cancel");
     let data = dir.join("data");
     record_fixture(&fixture("ac1_six_min.jsonl"), &data);
-    let socket = dir.join("camd.sock");
+    let socket = test_socket(&dir, "camd");
     let mut daemon = Daemon::start(
         &data,
         &socket,

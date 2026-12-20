@@ -1,9 +1,9 @@
-#![cfg(unix)]
-
 //! AC③：第二個 camd 必須非零 exit 並說清楚「已在執行（pid N）」；被 `kill -9`
 //! 留下的 stale 鎖要能接手。
 //!
 //! 這條測試不需要相機：`--uri` 指向關閉的埠，camd 只會停在 Disconnected 並重試。
+
+mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,26 +24,26 @@ fn unique_dir(tag: &str) -> PathBuf {
 }
 
 fn spawn_camd(dir: &Path, socket: &Path) -> Child {
-    Command::new(camd_bin())
-        .arg("--dir")
+    let mut cmd = Command::new(camd_bin());
+    cmd.arg("--dir")
         .arg(dir)
         .arg("--socket")
         .arg(socket)
         .arg("--uri")
         .arg("rtsp://127.0.0.1:1/test.264")
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn camd")
+        .stderr(Stdio::piped());
+    support::new_process_group(&mut cmd);
+    cmd.spawn().expect("spawn camd")
 }
 
 fn wait_for_socket(socket: &Path, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if socket.exists() {
-            // socket 檔出現後再等一下，確保 accept 迴圈已啟動。
-            std::thread::sleep(Duration::from_millis(100));
-            return true;
+        if let Ok(mut client) = Client::connect(socket) {
+            if client.call("ping", serde_json::json!({})).is_ok() {
+                return true;
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -58,7 +58,7 @@ fn cleanup(dir: &Path) {
 fn second_instance_is_rejected_and_names_the_holder() {
     let dir = unique_dir("second");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
 
     let mut first = spawn_camd(&dir, &socket);
     assert!(
@@ -111,7 +111,7 @@ fn second_instance_is_rejected_and_names_the_holder() {
 fn stale_lock_from_killed_daemon_is_taken_over() {
     let dir = unique_dir("stale");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
 
     let mut first = spawn_camd(&dir, &socket);
     assert!(
@@ -151,11 +151,14 @@ fn lock_pid(lock: &Path) -> u32 {
 
 /// k30 item 7：鎖檔上的 pid 還活著但**不是 camd**（例如 pid 被其他程式重用），
 /// 視為 stale 接手，不得永久拒絕啟動。
+/// 限 Unix：Windows 的 `pid_alive` 只查 OpenProcess，不查映像名稱是否為 camd
+///（`bins/camd/src/lock.rs:123-147` 的既有平台差異，屬 k44）。
+#[cfg(unix)]
 #[test]
 fn live_non_camd_pid_in_lock_is_taken_over() {
     let dir = unique_dir("noncamd");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
     let lock = dir.join("camd.lock");
     let mut sleeper = Command::new("sleep").arg("300").spawn().unwrap();
     std::fs::write(&lock, format!("{}\n", sleeper.id())).unwrap();
@@ -192,7 +195,7 @@ fn live_non_camd_pid_in_lock_is_taken_over() {
 fn zombie_pid_in_lock_is_taken_over() {
     let dir = unique_dir("zombie");
     std::fs::create_dir_all(&dir).unwrap();
-    let socket = dir.join("camd.sock");
+    let socket = support::test_socket(&dir, "camd");
     let lock = dir.join("camd.lock");
     // 不 wait 的子行程結束後會停在 Z 狀態（殭屍）。
     let mut child = Command::new("true").spawn().unwrap();

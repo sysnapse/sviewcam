@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! k16 F1：last_ms 是 exclusive 右端時的 headless 邊界行為。
 //!
 //! 先用真 camd-replay --h264 錄出 4 段真 H.264 素材，SIGTERM 收段後再起一個
@@ -42,7 +40,7 @@ fn static_library_headless_snapshot_clamps_at_exclusive_right_end() {
     let h264 = generate_h264(&dir, 2);
     let replay = ReplayServer::start(&h264, &dir);
     let data = dir.join("data");
-    let live_socket = dir.join("live.sock");
+    let live_socket = test_socket(&dir, "live");
     let live = Daemon::start(&data, &live_socket, &replay.uri, &ffmpeg_bin());
     wait_segments(&live_socket, 4, Duration::from_secs(20));
     // 4 段（約 8 秒）閉合後，等當前正在寫的新段累積約 0.9 秒再停；避免
@@ -52,7 +50,7 @@ fn static_library_headless_snapshot_clamps_at_exclusive_right_end() {
     live.stop_graceful();
 
     // 靜態 camd：同一個資料目錄，相機位址關閉，不再有新段。
-    let socket = dir.join("static.sock");
+    let socket = test_socket(&dir, "static");
     let daemon = Daemon::start(
         &data,
         &socket,
