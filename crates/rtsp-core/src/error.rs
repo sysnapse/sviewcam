@@ -21,6 +21,10 @@ pub enum Error {
 
     #[error("SViewWifi 權杖缺失：{0}")]
     TokenMissing(String),
+
+    /// 協議 adapter 尚未支援的操作（目前用於未經真機驗證的 jl 骨架）。
+    #[error("unsupported: {0}")]
+    Unsupported(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

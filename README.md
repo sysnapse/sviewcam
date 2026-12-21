@@ -602,6 +602,23 @@ controller 往返＋JPEG 解碼耗時、`sha256` 是解碼後 RGBA 的雜湊。`
 - 截圖／匯出檔案選擇與進度細節以現有 IPC 參數為限；切片 2 新增 `live_frame`，切片 3 新增
   `set_config` 與 `status.config`（皆為加法兼容，既有方法語義不變）。
 
+## M5 相機協議 adapter（sview／jl 骨架）
+
+- trait `Adapter` 在 `crates/rtsp-core/src/adapter/mod.rs`：`name()`、`set_params(StreamParams)`、
+  `open(&Endpoint)` 回 `StreamPlan { config: SessionConfig, factory: Box<dyn LinkFactory> }`，
+  `parse_sdp(&str)` 回 `SdpInfo`。adapter 只管協議入口；拉流、重連、緩衝與匯出留在 core。
+- `SviewAdapter`（sview，主力）：重用既有 `TcpLinkFactory`、`SessionConfig` 與 `sdp::parse`；
+  `Endpoint { host, rtsp_port, token }`，預設串流路徑 `/test.264`，可用
+  `StreamParams { stream_path: Some("/...") }` 覆寫（不接受空白或空字串）。不改既有 session／camd
+  路徑與斷言。
+- `JlAdapter`（杰理）：**未經真機驗證**。目前只有 trait 骨架：`open` 與 `parse_sdp` 回
+  `Error::Unsupported`，不建立連線、不做功能。feature `jl` **預設關閉**；關閉時 `jl` 模組不編入，
+  主線 `cargo test --locked --workspace` 不受影響。開啟後才編譯 jl 骨架與其 fixture 測試。
+- feature 用法：`cargo test -p rtsp-core --features jl`；不引入新外部 crate。
+- fixture：`adapter_sview_fixture` 用既有 `fixtures/sview-m0.jsonl` 與 `ReplayFactory` 走完整
+  session 狀態機，並用 `SviewAdapter::parse_sdp` 解析 fixture 內的 SDP；`fixtures/jl-skeleton.jsonl`
+  只是未經真機驗證的骨架占位（非真機錄製，0 步驟、0 連線），不放在 `fixtures/m1/`。
+
 ## Windows（x86_64）
 
 k41 新增 Windows x86_64 建置與執行支援；Unix（Linux／macOS）既有行為不變。協議、方法、錯誤碼與
