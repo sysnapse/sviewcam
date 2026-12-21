@@ -10,6 +10,7 @@
 //! 傳輸層抽象成 [`link::Link`] / [`link::LinkFactory`]，因此同一條重連狀態機
 //! 可以跑在真機（TCP 554 + UDP RTP）或錄製 fixture（[`replay`]）之上。
 
+pub mod adapter;
 pub mod clock;
 pub mod error;
 pub mod fps;
@@ -22,6 +23,9 @@ pub mod sdp;
 pub mod session;
 pub mod sink;
 
+pub use adapter::{Adapter, Endpoint, SviewAdapter, StreamParams, StreamPlan};
+#[cfg(feature = "jl")]
+pub use adapter::JlAdapter;
 pub use clock::{Clock, RealClock, VirtualClock};
 pub use error::{Error, Result};
 pub use fps::{FpsEstimator, FpsStats};

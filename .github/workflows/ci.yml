@@ -79,6 +79,10 @@ jobs:
       - name: cargo test --workspace
         run: cargo test --workspace --locked
 
+      # k17：jl adapter 在 feature `jl` 下（預設關閉；上面的 workspace 測試不編入它）。
+      - name: cargo test rtsp-core --features jl
+        run: cargo test --locked -p rtsp-core --features jl
+
       # 解碼失敗時測試會把段檔留在 target/k15-fail-*.mkv；上傳讓失敗可追。
       - name: Upload failing segments
         if: failure()

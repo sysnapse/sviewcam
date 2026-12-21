@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "SViewWifi RTSP/RTP client core (M0 spike): handshake, RTP depacketizer, reconnect state machine"
 
+[features]
+default = []
+jl = []
+
+[[test]]
+name = "jl_fixture"
+required-features = ["jl"]
+
 [dependencies]
 async-trait = "0.1"
 base64 = "0.22"
