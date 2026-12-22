@@ -78,8 +78,9 @@ cargo run -p replay -- --input fixtures/m1/ac1_six_min.jsonl \
 
 **需求**：`ffmpeg` 與 `ffprobe` 必須在 `PATH`，版本 ≥ 4.4（`camctl` 會先跑 `ffmpeg -version`，
 太舊或缺失會明確報錯，不會靜默退回別的二進位）。CI 一律用 ubuntu-latest 的系統 ffmpeg；
-arm64 devbox 可用 `fixtures/m2/fetch_ffmpeg.sh` 下載釘死版本的靜態檔到 `.tools/ffmpeg/`
-（URL 與 sha256 在腳本內，版本 7.0.2；`.tools/` 不進 git）。Windows 上 `camd`／`camctl`
+arm64／x86_64 devbox 可用 `fixtures/m2/fetch_ffmpeg.sh` 下載釘死版本的靜態檔到 `.tools/ffmpeg/`
+（依 `uname -m` 選 arm64 或 amd64，URL 與 sha256 在腳本內，版本 7.0.2；`.tools/` 不進 git）。
+Windows 上 `camd`／`camctl`
 的 ffmpeg 查找順序見「Windows（x86_64）」節；`ffprobe` 仍以 `PATH` 搜尋。
 
 ```sh
