@@ -249,6 +249,85 @@ impl NalSink for RecordingSink {
 mod tests {
     use super::*;
 
+    /// k49：Windows 抖動會在相鄰 NAL 間隔 >250ms 時觸發 ring 的 implicit gap；待 IDR
+    /// 期間被丟棄的 P 幀不能讓之後 `gap()` 再把同一段空窗算一次。否則段尾 2003、
+    /// 重連首個 IDR 9424 的實際空窗 7421ms 會被寫成 7933ms（多算 512ms）。
+    #[test]
+    fn implicit_gap_is_not_double_counted_by_recording_sink() {
+        use crate::{config::ConfigState, timeline::TimelineClock, Shared};
+        use camcore::{RingConfig, RingWriter};
+
+        const SPS: [u8; 5] = [0x67, 0x64, 0x00, 0x28, 0xAC];
+        const PPS: [u8; 4] = [0x68, 0xEE, 0x3C, 0x80];
+        const IDR: [u8; 4] = [0x65, 0x11, 0x22, 0x33];
+        const P: [u8; 4] = [0x41, 0x11, 0x22, 0x33];
+
+        let dir = std::env::temp_dir().join(format!(
+            "camd-stream-implicit-gap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (ring, _report) = RingWriter::open(RingConfig::new(&dir)).unwrap();
+        let shared = Arc::new(Shared::new(
+            dir.join("camd.sock"),
+            dir.clone(),
+            ring,
+            TimelineClock::new(dir.clone(), None),
+            std::path::PathBuf::from("ffmpeg"),
+            ConfigState::load(None, None).0,
+        ));
+        let mut sink = RecordingSink {
+            shared: Arc::clone(&shared),
+            restart_prev_end: None,
+            restart_gap_reported: false,
+            last_at_ms: None,
+            awaiting_idr: true,
+        };
+
+        sink.nal_at(&SPS, 0);
+        sink.nal_at(&PPS, 0);
+        sink.nal_at(&IDR, 0);
+        // 連續 P 幀（間隔 ≤250ms）鋪滿 2 秒段，2003 的 IDR 正常切段。
+        for t in [200, 400, 600, 800, 1000, 1200, 1400, 1600, 1800, 1960, 1980] {
+            sink.nal_at(&P, t);
+        }
+        sink.nal_at(&IDR, 2003);
+        // 下一幀遲到 512ms：ring 記 implicit gap 512，把 2003 段以 2003 關閉。
+        // 之後的 P 幀在等 IDR，不得把 2003 段的空窗再算一次。
+        sink.nal_at(&P, 2515);
+        sink.nal_at(&P, 2555);
+        // RST 後 9424 才收到首個 RTP（IDR）：顯式 gap = 9424 - 2515 = 6909，
+        // 加上已記入 pending_gap 的 512，總空窗 = 7421 = 9424 - 2003。
+        sink.gap(9424, 9999, "test reconnect");
+        sink.nal_at(&IDR, 9424);
+        sink.nal_at(&P, 9464);
+        // 再收一次段，讓第三段進索引（只列已關閉段）。
+        sink.nal_at(&P, 9500);
+        sink.gap(12000, 9999, "test close");
+
+        let ring = shared.ring.lock().unwrap();
+        let rows = ring.index().rows().unwrap();
+        assert_eq!(rows.len(), 3, "應有 0..2003、2003..2003、9424.. 三段：{rows:?}");
+        assert_eq!(rows[0].t_start, 0);
+        assert_eq!(rows[0].t_end, 2003);
+        assert_eq!(rows[1].t_start, 2003);
+        assert_eq!(rows[1].t_end, 2003, "implicit gap 應把 2003 段以 2003 關閉");
+        assert_eq!(rows[2].t_start, 9424);
+        let expected_gap = rows[2].t_start - rows[0].t_end;
+        assert_eq!(expected_gap, 7421);
+        assert_eq!(
+            rows[2].gap_ms,
+            Some(expected_gap),
+            "新段 gap_ms 應等於 9424-2003=7421，不得把 512ms implicit gap 重複計入：{rows:?}"
+        );
+        drop(ring);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parses_port_and_default() {
         assert_eq!(
