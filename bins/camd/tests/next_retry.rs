@@ -87,20 +87,18 @@ impl Daemon {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn camd");
+        // k49：Windows named pipe 一次只有一個實例；連上不代表 camd 已能處理 RPC，
+        // 也可能剛好撞上 accept thread 重建 pipe。啟動就緒一律以 ping 成功為準。
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            #[cfg(unix)]
-            if socket.exists() {
-                std::thread::sleep(Duration::from_millis(100));
-                return Self { child };
-            }
-            #[cfg(windows)]
-            if Client::connect(socket).is_ok() {
-                return Self { child };
+            if let Ok(mut client) = Client::connect(socket) {
+                if client.call("ping", serde_json::json!({})).is_ok() {
+                    return Self { child };
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        panic!("camd 沒有在 15 秒內 bind socket");
+        panic!("camd 沒有在 15 秒內可連線並回應 ping");
     }
 
     fn alive(&mut self) -> bool {
@@ -165,9 +163,29 @@ impl Drop for Replay {
 }
 
 fn status(socket: &Path) -> serde_json::Value {
-    let mut client = Client::connect(socket).unwrap_or_else(|e| panic!("連 camd 失敗：{e}"));
-    camipc::client::into_result(client.call("status", serde_json::json!({})).unwrap())
-        .unwrap_or_else(|e| panic!("status 失敗：{e:?}"))
+    // k49：Windows 上一次連線關閉後，camipc accept loop 會重建 named pipe，
+    // 這段窗口內 `Client::connect` 會短暫回「系統找不到指定的檔案 (os error 2)」。
+    // 這不是 camd 掛掉；在期限內重試連線，避免把 pipe 重建窗口誤判成失敗。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_error = None;
+    loop {
+        match Client::connect(socket) {
+            Ok(mut client) => {
+                return camipc::client::into_result(client.call("status", serde_json::json!({})).unwrap())
+                    .unwrap_or_else(|e| panic!("status 失敗：{e:?}"));
+            }
+            Err(e) => {
+                last_error = Some(e);
+                if Instant::now() >= deadline {
+                    panic!(
+                        "連 camd 失敗（重試至 5 秒）：{}",
+                        last_error.expect("有錯誤")
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 fn free_port() -> u16 {

@@ -137,6 +137,12 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
     // 這裡改用 `select=lte(t,偏移)` 在輸出時間軸上挑「不晚於 at」的所有幀，
     // 搭配 `-update 1` 覆寫同一個檔，最後留下的就是 at 或之前最近的一幀；
     // 解碼整個段（≤16 秒）換取確定性。
+    //
+    // k49：輸入幀的 pts 是 host 抵達時間（Windows 抖動下可能出現 87／88 ms 這種
+    // 相差 1 ms 的相鄰幀），直接餵給 time base 1/25 的 mjpeg 編碼器時兩幀會量化成
+    // 同一個輸出 pts，ffmpeg 會以 `Invalid pts (2) <= last (2)` 失敗。`showinfo` 必須
+    // 放在 `setpts` 之前（`actual_ms` 仍回報原串流時間），`setpts` 只把編碼器輸入的
+    // pts 重編成單調遞增的 N/FRAME_RATE；選幀條件與最後一幀的語義完全不變。
     let offset = req
         .at_ms
         .saturating_sub(row.t_start)
@@ -151,7 +157,9 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
         .arg("-i")
         .arg(dir.join(&row.name))
         .arg("-vf")
-        .arg(format!("select=lte(t\\,{offset_secs:.3}),showinfo"))
+        .arg(format!(
+            "select=lte(t\\,{offset_secs:.3}),showinfo,setpts=N/FRAME_RATE/TB"
+        ))
         .arg("-vsync")
         .arg("0")
         .arg("-update")
