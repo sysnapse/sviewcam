@@ -196,6 +196,24 @@ fn run_set_retain_mode(
 }
 
 /// 即時預覽模式：每 250 ms 經同一個 controller 取一幀並解碼，持續 `live_ms`。
+/// 預覽輪詢可重試的暫時性錯誤：GOP cache 正在換 IDR（`NO_FRAME` + `no_idr_yet`）
+/// 或短暫停滯（`LIVE_STALE`）。參數錯誤、BUSY、內部錯誤都不可重試。
+fn is_transient_live_error(error: &CamuiError) -> bool {
+    match error {
+        CamuiError::Rpc { code, data, .. } => match code.as_str() {
+            "LIVE_STALE" => true,
+            "NO_FRAME" => {
+                data.as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                    == Some("no_idr_yet")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn run_live_mode(
     c: &mut CamuiController,
     live_ms: u64,
@@ -219,19 +237,25 @@ fn run_live_mode(
     let mut frames: Vec<Value> = Vec::new();
     let mut last_error: Option<CamuiError> = None;
     let mut seq = 0u64;
+    let mut first = true;
     loop {
-        if seq > 0 {
+        if !first {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(now)));
+            std::thread::sleep(
+                Duration::from_millis(250).min(deadline.saturating_duration_since(now)),
+            );
             if Instant::now() >= deadline {
                 break;
             }
         }
+        first = false;
         match c.live_frame_to(&path) {
             Ok(frame) => {
+                // 暫時性錯誤後恢復：不要把舊錯誤帶到收尾。
+                last_error = None;
                 frames.push(json!({
                     "seq": seq,
                     "wall_ms": start.elapsed().as_millis() as u64,
@@ -249,6 +273,13 @@ fn run_live_mode(
                 seq += 1;
             }
             Err(e) => {
+                // k49：GOP cache 週期性清空（新 IDR 尚未成完整畫面）或短暫停滯不是
+                // 致命錯誤；在 deadline 內繼續輪詢，讓預覽從下一個可解畫面接上。
+                // 非暫時性錯誤（BAD_PARAMS／BUSY 等）仍立即失敗。
+                if is_transient_live_error(&e) {
+                    last_error = Some(e);
+                    continue;
+                }
                 last_error = Some(e);
                 break;
             }
@@ -279,10 +310,14 @@ fn run_live_mode(
         "error": Value::Null,
     });
     if let Some(e) = last_error {
-        let value = e.structured_json();
-        obj["error"] = value;
-        *live = obj;
-        return Err(e);
+        // 一幀都沒有，或錯誤本來就不可重試：保留原本的失敗結果。
+        // 有拿到畫面、只是收尾前最後一次是暫時性錯誤時，視為成功（error=null）。
+        if count == 0 || !is_transient_live_error(&e) {
+            let value = e.structured_json();
+            obj["error"] = value;
+            *live = obj;
+            return Err(e);
+        }
     }
     *live = obj;
     Ok(())

@@ -144,3 +144,72 @@ fn live_preview_updates_within_two_seconds_for_ten_seconds() {
     daemon.stop();
     drop(replay);
 }
+
+/// k49：`camd` 在解出第一個 IDR 前會回 `NO_FRAME(no_idr_yet)`。這裡把來源 H.264
+/// 的第一個 IDR 拿掉，讓第一個 IDR 約在 2 秒後才到；舊版 camui 把 no_idr_yet 當
+/// 致命錯誤立即退出（rc=2），修正後應在 deadline 內持續輪詢並成功取得畫面。
+#[test]
+fn live_waits_for_first_idr_instead_of_exiting_on_no_idr_yet() {
+    let dir = unique_dir("livenoidr");
+    let h264 = generate_h264(&dir, 3);
+    remove_first_idr(&h264);
+    let replay = ReplayServer::start(&h264, &dir);
+    let data = dir.join("data");
+    let socket = test_socket(&dir, "camd");
+    let mut daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg_bin());
+
+    // 不等待錄影段就緒：此刻 camd 尚未解到 IDR，live_frame 會先回 NO_FRAME(no_idr_yet)。
+    let out_dir = dir.join("out");
+    let (code, stdout, stderr) = run_camui_headless(&socket, &out_dir, ["--live-ms", "5000"]);
+    assert_eq!(
+        code, 0,
+        "no_idr_yet 應在 deadline 內重試而不是立即失敗；stderr={stderr}\nstdout={stdout}"
+    );
+    let value: Value = serde_json::from_str(&stdout).expect("stdout 應為 JSON");
+    assert_eq!(value["ok"], true, "ok 應為 true：{value}");
+    let count = value["live"]["count"].as_u64().unwrap();
+    assert!(count >= 1, "取得首個 IDR 後應至少有一幀：{value}");
+    assert_eq!(value["error"], Value::Null, "error 應為 null：{value}");
+
+    assert!(daemon.alive(), "camd 應仍存活");
+    daemon.stop();
+    drop(replay);
+}
+
+/// 移除 Annex-B 串流裡第一個 IDR（type 5）NAL（含其 start code）。
+fn remove_first_idr(path: &std::path::Path) {
+    let data = std::fs::read(path).unwrap();
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            let mut start = i;
+            if start > 0 && data[start - 1] == 0 {
+                start -= 1;
+            }
+            starts.push(start);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    for (idx, &start) in starts.iter().enumerate() {
+        let nal_start = if data[start] == 0 && data[start + 1] == 0 && data[start + 2] == 0 {
+            start + 4
+        } else {
+            start + 3
+        };
+        if nal_start >= data.len() {
+            continue;
+        }
+        if data[nal_start] & 0x1f == 5 {
+            let end = starts.get(idx + 1).copied().unwrap_or(data.len());
+            let mut out = Vec::with_capacity(data.len() - (end - start));
+            out.extend_from_slice(&data[..start]);
+            out.extend_from_slice(&data[end..]);
+            std::fs::write(path, out).unwrap();
+            return;
+        }
+    }
+    panic!("找不到 IDR NAL");
+}

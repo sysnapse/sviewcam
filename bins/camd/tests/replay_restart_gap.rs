@@ -457,9 +457,25 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
     // 抵達 jitter 可達 100ms 以上（<250ms 不觸發 implicit gap），段尾最後兩幀的間隔
     // 可能遠大於 40ms。改由 ffprobe 讀該段 frame pts 當獨立來源，算出 snapshot 應選到
     // 的那一幀（相對段首 ≤ offset 的最大 pts）。
-    let offset_ms = snap_at - prev_start;
+    // prev 可能是 implicit gap 關掉留下的一幀零長段（t_start == t_end，如 2003..2003），
+    // 此時 snap_at = prev_end - 1 會落在更早的段內，snapshot 回傳的 segment 才是實際
+    // 被截圖的那一段；用回傳的 segment 查 t_start 與 ffprobe，不要硬用 prev_start。
+    let snap_name = value["snapshot"]["segment"]
+        .as_str()
+        .unwrap_or(prev_name);
+    let snap_row = rows
+        .iter()
+        .find(|r| r["name"].as_str() == Some(snap_name))
+        .unwrap_or_else(|| panic!("snapshot 回傳的 segment {snap_name} 不在 rows：{rows:?}"));
+    let seg_start = snap_row["t_start_ms"].as_u64().unwrap_or(prev_start);
+    let offset_ms = snap_at.checked_sub(seg_start).unwrap_or_else(|| {
+        panic!(
+            "snap_at（{snap_at}）早於 snapshot 段起點（{seg_start}）：segment={snap_name}，prev={prev:?}，snapshot={}",
+            value["snapshot"]
+        )
+    });
     let expected_actual =
-        prev_start + ffprobe_last_frame_offset_ms(&data.join(prev_name), offset_ms);
+        seg_start + ffprobe_last_frame_offset_ms(&data.join(snap_name), offset_ms);
     assert!(
         actual <= snap_at,
         "actual_ms 不得晚於 snap 後 at_ms：at_ms={snap_at}，actual_ms={actual}"

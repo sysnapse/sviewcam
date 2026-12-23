@@ -646,6 +646,24 @@ fn snapshot_ipc_matches_cli_pixels() {
     });
     assert!(ready, "camd-replay 沒有在 30 秒內錄出 4 個段");
 
+    // k49：CLI 與 IPC 各自解析 `--at -4s`。若串流還在錄，兩次呼叫之間可能有新段
+    // 閉合，anchor 相差一整段，像素自然不同。先停掉來源並等 camd 進入 Disconnected，
+    // 索引不再前進，兩次呼叫才會針對同一個 anchor 比較。
+    let _ = replay.kill();
+    let _ = replay.wait();
+    let stopped = wait_until(10, || {
+        let (code, out, _) = run_camctl(&["status", "--socket", &socket, "--json"]);
+        if code != Some(0) {
+            return false;
+        }
+        let value: serde_json::Value = match serde_json::from_str(&out) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        value["camera"]["state"] == "Disconnected"
+    });
+    assert!(stopped, "停止來源後 camd 應進入 Disconnected");
+
     let out_dir = root.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
     let cli_jpg = out_dir.join("cli.jpg");
