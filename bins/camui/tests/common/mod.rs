@@ -371,6 +371,8 @@ pub struct ReplayServer {
     child: Child,
     pub port: u16,
     pub uri: String,
+    h264: PathBuf,
+    dir: PathBuf,
 }
 
 impl ReplayServer {
@@ -403,7 +405,32 @@ impl ReplayServer {
             child,
             port,
             uri: format!("rtsp://127.0.0.1:{port}/test.264"),
+            h264: h264.to_path_buf(),
+            dir: dir.to_path_buf(),
         }
+    }
+
+    /// k50：在同一個 port 重新啟動 replay（模擬來源短暫消失後回來），讓已經在
+    /// 輪詢的 camd／live preview 可以重新連上同一個 URL。呼叫前先 `kill_now()`。
+    pub fn restart_on_same_port(&mut self) {
+        let mut cmd = Command::new(require_bin("camd-replay"));
+        cmd.args([
+            "--listen",
+            &format!("127.0.0.1:{}", self.port),
+            "--fps",
+            "25",
+            "--gop-ms",
+            "1000",
+        ])
+        .arg("--port-file")
+        .arg(self.dir.join("replay.port"))
+        .arg("--h264")
+        .arg(&self.h264)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        prepare_child_command(&mut cmd);
+        self.child = cmd.spawn().expect("spawn camd-replay（同埠重啟）");
+        std::thread::sleep(Duration::from_millis(80));
     }
 
     pub fn pid(&self) -> u32 {
@@ -596,6 +623,32 @@ pub fn wait_segments(socket: &Path, at_least: u64, timeout: Duration) -> Value {
 }
 
 /// 跑 `camui --headless`，回傳 (exit code, stdout, stderr)。
+
+/// k50：背景啟動 `camui --headless`，讓測試能在它輪詢期間操作來源（例如 kill
+/// replay 製造 LIVE_STALE，再同埠重啟）。回傳的 Child 由呼叫端用 `read_pipe`
+/// 讀完 stdout/stderr 並 wait。
+pub fn spawn_camui_headless<I, S>(
+    socket: &Path,
+    output_dir: &Path,
+    args: I,
+) -> Child
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = Command::new(require_bin("camui"));
+    cmd.arg("--headless")
+        .arg("--socket")
+        .arg(socket)
+        .arg("--output-dir")
+        .arg(output_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    prepare_child_command(&mut cmd);
+    cmd.spawn().expect("spawn camui --headless（背景）")
+}
 
 /// headless stdout 的固定頂層鍵（單一物件、不隨版本增刪鍵）；逐鍵比對，不接受只查子集。
 pub const HEADLESS_TOP_LEVEL_KEYS: [&str; 10] = [

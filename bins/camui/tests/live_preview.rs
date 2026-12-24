@@ -176,6 +176,68 @@ fn live_waits_for_first_idr_instead_of_exiting_on_no_idr_yet() {
     drop(replay);
 }
 
+/// k50：有畫面後中途遇到 LIVE_STALE／NO_FRAME（來源消失超過 2 秒），在 deadline
+/// 內重試並在來源同埠回來後恢復；收尾時 error 必須是 null（瞬時錯誤不翻失敗）。
+/// 不另加欄位：用既有 frames[].wall_ms 的空窗 >2000ms 證明真的經過 stale，且
+/// 空窗前後都有成功幀。
+#[test]
+fn live_recovers_after_midstream_stale() {
+    let dir = unique_dir("livestale");
+    let h264 = generate_h264(&dir, 6);
+    let mut replay = ReplayServer::start(&h264, &dir);
+    let data = dir.join("data");
+    let socket = test_socket(&dir, "camd");
+    let mut daemon = Daemon::start(&data, &socket, &replay.uri, &ffmpeg_bin());
+    wait_segments(&socket, 2, Duration::from_secs(15));
+
+    let out_dir = dir.join("out");
+    let mut child = spawn_camui_headless(&socket, &out_dir, ["--live-ms", "12000"]);
+
+    // 先讓 live 輪詢穩定取得畫面，再讓來源消失 >2 秒（LIVE_MAX_AGE_MS）製造 stale。
+    std::thread::sleep(Duration::from_millis(2500));
+    replay.kill_now();
+    std::thread::sleep(Duration::from_millis(2600));
+    replay.restart_on_same_port();
+
+    let (stdout, stderr) = read_pipe(&mut child);
+    let status = child.wait().expect("wait camui");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "中途 stale 後應在 deadline 內恢復並成功；stderr={stderr}\nstdout={stdout}"
+    );
+    let value: Value = serde_json::from_str(&stdout).expect("headless stdout 應為 JSON");
+    common::assert_headless_config_null(&value);
+    assert_eq!(value["ok"], true, "ok 應為 true：{value}");
+    assert_eq!(value["error"], Value::Null, "error 應為 null：{value}");
+    let live = &value["live"];
+    assert_eq!(live["error"], Value::Null, "live.error 應為 null：{live}");
+    let frames = live["frames"].as_array().expect("live.frames");
+    assert!(frames.len() >= 3, "應取得 stale 前後的畫面：{live}");
+    let mut gap_at = None;
+    for (i, pair) in frames.windows(2).enumerate() {
+        let before = pair[0]["wall_ms"].as_u64().unwrap();
+        let after = pair[1]["wall_ms"].as_u64().unwrap();
+        if after.saturating_sub(before) > 2000 {
+            assert!(
+                gap_at.is_none(),
+                "應只有一次來源消失造成的空窗：{live}"
+            );
+            gap_at = Some(i);
+        }
+    }
+    let gap_at = gap_at.expect("應有 >2000ms 的 stale 空窗（frames.wall_ms）");
+    assert!(
+        gap_at + 2 <= frames.len(),
+        "空窗後應還有成功幀（恢復）：{live}"
+    );
+
+    assert!(daemon.alive(), "camd 應仍存活");
+    daemon.stop();
+    drop(replay);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 移除 Annex-B 串流裡第一個 IDR（type 5）NAL（含其 start code）。
 fn remove_first_idr(path: &std::path::Path) {
     let data = std::fs::read(path).unwrap();

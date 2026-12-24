@@ -453,29 +453,38 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
         prev_end - 1,
         "請求 gap 中點 {gap_mid} 應 snap 到前一段 exclusive t_end 的前一點（{prev_end} - 1），不是留在 gap 內\n{value}"
     );
-    // 期望值不可用「幀距 40ms」推算：串流時間是 host 抵達時鐘，Windows runner 上幀
-    // 抵達 jitter 可達 100ms 以上（<250ms 不觸發 implicit gap），段尾最後兩幀的間隔
-    // 可能遠大於 40ms。改由 ffprobe 讀該段 frame pts 當獨立來源，算出 snapshot 應選到
-    // 的那一幀（相對段首 ≤ offset 的最大 pts）。
-    // prev 可能是 implicit gap 關掉留下的一幀零長段（t_start == t_end，如 2003..2003），
-    // 此時 snap_at = prev_end - 1 會落在更早的段內，snapshot 回傳的 segment 才是實際
-    // 被截圖的那一段；用回傳的 segment 查 t_start 與 ffprobe，不要硬用 prev_start。
+    // k50：期望值完全由 index rows 與 ffprobe 獨立推算，不看 snapshot 回傳的
+    // segment 再反推（舊寫法即使選錯段也會自我一致）。期望段 = 唯一包含 snap_at
+    // 且非零長的已閉合段；prev 可能是 implicit gap 留下的零長段（t_start ==
+    // t_end，如 2003..2003），snap_at = prev_end - 1 會落在更早的段內，所以要
+    // 排除零長段後再找。期望 actual = 該段 ffprobe frame pts 中不晚於 offset 的
+    // 最後一幀（offset 依 snapshot 的 exclusive t_end 規則退 1 ms）。這裡的
+    // `snap_at <= r.t_end` 是含端點搜尋（與 snapshot 先選段一致），再以
+    // `min(t_end - t_start - 1)` 把落在 exclusive 端點的 offset 收回段內。
+    let expected_rows: Vec<_> = index_rows
+        .iter()
+        .filter(|r| {
+            r.closed && r.t_end > r.t_start && r.t_start <= snap_at && snap_at <= r.t_end
+        })
+        .collect();
+    assert_eq!(
+        expected_rows.len(),
+        1,
+        "snap_at={snap_at} 應只落在一個非零長已閉合段：{expected_rows:?}／{index_rows:?}"
+    );
+    let expected_row = expected_rows[0];
+    let expected_offset = snap_at
+        .saturating_sub(expected_row.t_start)
+        .min(expected_row.t_end - expected_row.t_start - 1);
+    let expected_actual = expected_row.t_start
+        + ffprobe_last_frame_offset_ms(&data.join(&expected_row.name), expected_offset);
     let snap_name = value["snapshot"]["segment"]
         .as_str()
-        .unwrap_or(prev_name);
-    let snap_row = rows
-        .iter()
-        .find(|r| r["name"].as_str() == Some(snap_name))
-        .unwrap_or_else(|| panic!("snapshot 回傳的 segment {snap_name} 不在 rows：{rows:?}"));
-    let seg_start = snap_row["t_start_ms"].as_u64().unwrap_or(prev_start);
-    let offset_ms = snap_at.checked_sub(seg_start).unwrap_or_else(|| {
-        panic!(
-            "snap_at（{snap_at}）早於 snapshot 段起點（{seg_start}）：segment={snap_name}，prev={prev:?}，snapshot={}",
-            value["snapshot"]
-        )
-    });
-    let expected_actual =
-        seg_start + ffprobe_last_frame_offset_ms(&data.join(snap_name), offset_ms);
+        .unwrap_or_else(|| panic!("snapshot 缺 segment：{}", value["snapshot"]));
+    assert_eq!(
+        snap_name, expected_row.name,
+        "snapshot 應選 snap_at={snap_at} 所屬的段（{expected_row:?}），不是 {snap_name}；rows={index_rows:?}"
+    );
     assert!(
         actual <= snap_at,
         "actual_ms 不得晚於 snap 後 at_ms：at_ms={snap_at}，actual_ms={actual}"
@@ -483,7 +492,7 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
     let diff = actual.abs_diff(expected_actual);
     assert!(
         diff <= 2,
-        "actual_ms 應等於 ffprobe frame pts 推出的幀（±2ms）：expected={expected_actual}，actual={actual}，at_ms={snap_at}，offset={offset_ms}（{prev:?}）"
+        "actual_ms 應等於 ffprobe frame pts 推出的幀（±2ms）：expected={expected_actual}，actual={actual}，at_ms={snap_at}，offset={expected_offset}，segment={expected_row:?}"
     );
 
     // 匯出：有效範圍（只含被殺那段）的 report t_start/t_end 要與實際檔長一致。

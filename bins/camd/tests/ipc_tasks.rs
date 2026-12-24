@@ -663,6 +663,30 @@ fn snapshot_ipc_matches_cli_pixels() {
         value["camera"]["state"] == "Disconnected"
     });
     assert!(stopped, "停止來源後 camd 應進入 Disconnected");
+    // k50：Disconnected 之後 ring 仍可能把最後一段收口，`latest_end_ms` 會再前進一次；
+    // 等索引 anchor 連續 3 次（約 400ms）不變，CLI 與 IPC 的 `--at -4s` 才會落在同一
+    // at_ms。全量平行跑時這個收口可能慢於 status 的 Disconnected。
+    let mut last_end: Option<u64> = None;
+    let mut stable = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let (code, out, _) = run_camctl(&["status", "--socket", &socket, "--json"]);
+        let end = (code == Some(0))
+            .then(|| serde_json::from_str::<serde_json::Value>(&out).ok())
+            .flatten()
+            .and_then(|v| v["recording"]["latest_end_ms"].as_u64());
+        if end.is_some() && end == last_end {
+            stable += 1;
+            if stable >= 3 {
+                break;
+            }
+        } else {
+            last_end = end;
+            stable = 0;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    assert!(stable >= 3, "Disconnected 後索引 latest_end 應穩定下來（last={last_end:?}）");
 
     let out_dir = root.join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
@@ -670,7 +694,7 @@ fn snapshot_ipc_matches_cli_pixels() {
     let ipc_jpg = out_dir.join("ipc.jpg");
     let data = root.join("data");
 
-    let (code, _out, err) = run_camctl(&[
+    let (code, out, err) = run_camctl(&[
         "snapshot",
         "--dir",
         data.to_str().unwrap(),
@@ -680,9 +704,11 @@ fn snapshot_ipc_matches_cli_pixels() {
         cli_jpg.to_str().unwrap(),
         "--ffmpeg",
         ffmpeg_bin().to_str().unwrap(),
+        "--json",
         "--force",
     ]);
     assert_eq!(code, Some(0), "CLI snapshot 失敗：{err}");
+    let cli_value: serde_json::Value = serde_json::from_str(&out).expect("CLI snapshot JSON");
 
     let (code, out, err) = run_camctl(&[
         "snapshot",
@@ -699,6 +725,16 @@ fn snapshot_ipc_matches_cli_pixels() {
     assert_eq!(code, Some(0), "IPC snapshot 失敗：{err}／{out}");
     let value: serde_json::Value = serde_json::from_str(&out).expect("IPC snapshot JSON");
     let snap = &value["snapshot"];
+    assert_eq!(
+        cli_value["snapshot"]["at_ms"], snap["at_ms"],
+        "CLI 與 IPC 的 --at -4s 應落在同一 at_ms（CLI={}，IPC={}）",
+        cli_value["snapshot"], snap
+    );
+    assert_eq!(
+        cli_value["snapshot"]["segment"], snap["segment"],
+        "CLI 與 IPC 應選同一段（CLI={}，IPC={}）",
+        cli_value["snapshot"], snap
+    );
     assert_eq!(snap["width"], 2560);
     assert_eq!(snap["height"], 1440);
     assert!(snap["actual_ms"].as_u64().is_some());
@@ -721,6 +757,151 @@ fn snapshot_ipc_matches_cli_pixels() {
         hashes.push(sha256_of(&raw));
     }
     assert_eq!(hashes[0], hashes[1], "CLI 與 IPC 解碼後像素不同");
+
+    let _ = replay.kill();
+    let _ = replay.wait();
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// k50：錄影仍在前進時 snapshot。既有 `snapshot_ipc_matches_cli_pixels` 為了比對
+/// CLI/IPC 像素先停掉來源並等 Disconnected（anchor 凍結）；這裡補上「來源活著、
+/// camera 仍是 Connected」的 IPC snapshot，並確認 snapshot 成功後索引仍在成長。
+#[test]
+fn snapshot_while_recording_keeps_advancing() {
+    let root = unique_dir("recording");
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source.h264");
+    let output = Command::new(ffmpeg_bin())
+        .args([
+            "-v", "error", "-y", "-f", "lavfi", "-i",
+            "testsrc2=size=2560x1440:rate=25", "-t", "10", "-c:v", "libx264",
+            "-g", "50", "-pix_fmt", "yuv420p", "-f", "h264",
+        ])
+        .arg(&source)
+        .output()
+        .expect("generate h264");
+    assert!(
+        output.status.success(),
+        "產生測試 H.264 失敗：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let port_file = root.join("port");
+    let mut replay = Command::new(require_bin("camd-replay"))
+        .arg("--h264")
+        .arg(&source)
+        .arg("--port-file")
+        .arg(&port_file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn camd-replay");
+    assert!(
+        wait_until(10, || port_file.is_file()),
+        "camd-replay 沒有寫 port file"
+    );
+    let port: u16 = std::fs::read_to_string(&port_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("port");
+    let daemon = Daemon::start(&root, &format!("rtsp://127.0.0.1:{port}/test.264"));
+    let socket = daemon.socket.to_str().unwrap().to_string();
+
+    let ready = wait_until(30, || {
+        let (code, out, _) = run_camctl(&["list-segments", "--socket", &socket, "--json"]);
+        code == Some(0) && out.matches("\"segment_id\"").count() >= 4
+    });
+    assert!(ready, "camd-replay 沒有在 30 秒內錄出 4 個段");
+
+    let (code, out, err) = run_camctl(&["status", "--socket", &socket, "--json"]);
+    assert_eq!(code, Some(0), "status 失敗：{err}");
+    let status: serde_json::Value = serde_json::from_str(&out).expect("status JSON");
+    assert_eq!(
+        status["camera"]["state"], "Connected",
+        "snapshot 前 camera 應為 Connected（錄影中）：{status}"
+    );
+
+    let segments_state = |socket: &str| -> (usize, u64) {
+        let (code, out, err) = run_camctl(&["list-segments", "--socket", socket, "--json"]);
+        assert_eq!(code, Some(0), "list-segments 失敗：{err}");
+        let value: serde_json::Value = serde_json::from_str(&out).expect("list-segments JSON");
+        let rows = value["segments"].as_array().expect("segments 陣列");
+        let latest = rows
+            .iter()
+            .filter_map(|r| r["t_end_ms"].as_u64())
+            .max()
+            .unwrap_or(0);
+        (rows.len(), latest)
+    };
+    let (count_before, latest_before) = segments_state(&socket);
+
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let jpg = out_dir.join("recording.jpg");
+    let (code, out, err) = run_camctl(&[
+        "snapshot",
+        "--ipc",
+        "--socket",
+        &socket,
+        "--at",
+        "-4s",
+        "-o",
+        jpg.to_str().unwrap(),
+        "--json",
+        "--force",
+    ]);
+    assert_eq!(code, Some(0), "錄影中 IPC snapshot 失敗：{err}／{out}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("IPC snapshot JSON");
+    let snap = &value["snapshot"];
+    assert_eq!(snap["width"], 2560);
+    assert_eq!(snap["height"], 1440);
+    let snap_at = snap["at_ms"].as_u64().expect("snapshot.at_ms");
+    let actual_ms = snap["actual_ms"].as_u64().expect("snapshot.actual_ms");
+    assert!(actual_ms <= snap_at, "actual_ms 不得晚於 at_ms：{snap}");
+
+    // snapshot 當下來源還活著、camd 仍是 Connected，且錄影索引在之後繼續前進。
+    assert!(
+        replay.try_wait().unwrap().is_none(),
+        "replay 應在 snapshot 時仍存活"
+    );
+    let advanced = wait_until(20, || {
+        let (count_now, latest_now) = segments_state(&socket);
+        count_now > count_before || latest_now > latest_before
+    });
+    assert!(
+        advanced,
+        "snapshot 後錄影應繼續前進：before=({count_before},{latest_before})，after={:?}",
+        segments_state(&socket)
+    );
+    let (code, out, err) = run_camctl(&["status", "--socket", &socket, "--json"]);
+    assert_eq!(code, Some(0), "status 失敗：{err}");
+    let status: serde_json::Value = serde_json::from_str(&out).expect("status JSON");
+    assert_eq!(
+        status["camera"]["state"], "Connected",
+        "snapshot 後 camera 應仍為 Connected：{status}"
+    );
+
+    // JPEG 尺寸正確：解成 rawvideo 後位元組數 = 2560*1440*3。
+    let raw = out_dir.join("recording.rgb");
+    let output = Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&jpg)
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24"])
+        .arg(&raw)
+        .output()
+        .expect("decode jpeg");
+    assert!(
+        output.status.success(),
+        "解碼 JPEG 失敗：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&raw).unwrap().len(),
+        2560 * 1440 * 3,
+        "JPEG 尺寸應為 2560x1440"
+    );
 
     let _ = replay.kill();
     let _ = replay.wait();
