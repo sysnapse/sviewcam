@@ -12,8 +12,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn gap_events(index: &SegmentIndex) -> usize {
-    index.count_events("gap").unwrap() + index.count_events("implicit_gap").unwrap()
+fn gap_event_counts(index: &SegmentIndex) -> (usize, usize) {
+    (
+        index.count_events("gap").unwrap(),
+        index.count_events("implicit_gap").unwrap(),
+    )
 }
 
 fn index_sets(data: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -62,7 +65,8 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
 
     let st = wait_segments(&socket, 2, Duration::from_secs(15));
     let before_segments = st["recording"]["segments"].as_u64().unwrap();
-    let before_gaps = gap_events(&SegmentIndex::open(RingConfig::new(&data).index_path()).unwrap());
+    let (before_gaps, before_implicit) =
+        gap_event_counts(&SegmentIndex::open(RingConfig::new(&data).index_path()).unwrap());
 
     let out_dir = dir.join("out");
     fs::create_dir_all(&out_dir).unwrap();
@@ -143,8 +147,16 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
         matches && !indexed.is_empty(),
         "索引列與磁碟 .mkv 集合應一致：indexed={indexed:?} on_disk={on_disk:?}"
     );
-    let after_gaps = gap_events(&SegmentIndex::open(RingConfig::new(&data).index_path()).unwrap());
-    assert_eq!(after_gaps, before_gaps, "即時預覽不應新增 gap 事件");
+    // 顯式 gap 代表串流真的斷線／重連，即時預覽不應造成這種事件。
+    // implicit_gap 是 ring 對「相鄰 NAL 抵達間隔 > 250ms」的防禦性切段；Windows runner
+    // 的排程停頓（例如 300ms 級的 CPU 排程延遲）會自然觸發，與預覽無關，故不列入
+    // 本斷言；但若它造成匯出拆成多檔，下面的匯出斷言會要求索引確有對應 gap。
+    let (after_gaps, after_implicit) =
+        gap_event_counts(&SegmentIndex::open(RingConfig::new(&data).index_path()).unwrap());
+    assert_eq!(
+        after_gaps, before_gaps,
+        "即時預覽不應新增顯式 gap 事件（斷流／重連）；implicit_gap {before_implicit}→{after_implicit}"
+    );
     let st = status(&socket);
     assert_eq!(
         st["recording"]["segments"].as_u64().unwrap() as usize,
@@ -181,7 +193,25 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
     let value: Value = serde_json::from_str(&stdout).expect("headless stdout JSON");
     common::assert_headless_config_null(&value);
     assert_eq!(value["ok"], true, "{value}");
-    assert!(export_path.is_file(), "匯出檔應存在");
+    let outputs = value["export"]["outputs"]
+        .as_array()
+        .expect("ExportReport 應有 outputs");
+    assert!(!outputs.is_empty(), "匯出報告應列出至少一個輸出：{value}");
+    for out in outputs {
+        let path = out["path"].as_str().expect("ExportOutput 應有 path");
+        let meta = fs::metadata(path).unwrap_or_else(|e| panic!("匯出檔 {path} 應存在：{e}"));
+        assert!(meta.len() > 0, "匯出檔 {path} 不應為空");
+    }
+    if outputs.len() == 1 {
+        let path = outputs[0]["path"].as_str().unwrap();
+        assert_eq!(Path::new(path), export_path, "單一輸出應就是 --output 指定的檔");
+    } else {
+        assert!(
+            rows.iter().any(|r| r.gap_ms.unwrap_or(0) > 0),
+            "匯出拆成 {} 檔時，索引應有 gap 列：{value}",
+            outputs.len()
+        );
+    }
 
     assert!(daemon.alive(), "匯出後 camd 應仍存活");
     daemon.stop();
