@@ -30,6 +30,72 @@ fn ffmpeg_bin() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("ffmpeg"))
 }
 
+/// k50：測試專用 ffmpeg 包裝檔，先檢查 `-vf` 的 filter 順序（`showinfo` 在
+/// `setpts=N/FRAME_RATE/TB` 之前）再 exec 真正的 ffmpeg。它擋的是「filter 字串
+/// 回歸」，不是行為證明；Linux ffmpeg 7.0.2 對重複輸出 pts 仍容忍（沒有 setpts
+/// 也會 PASS），Windows ffmpeg 8.1.4 才會以 `Invalid pts` 失敗。包裝檔會轉傳
+/// 子程序 exit code，路徑含空白也能用；檔名刻意不叫 ffmpeg，避免 Windows
+/// CreateProcess 先找到自己而遞迴。
+fn args_check_ffmpeg(dir: &Path, real: &Path) -> PathBuf {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let wrapper = dir.join(format!("ffmpeg-args-check{suffix}"));
+    let src = dir.join("ffmpeg_args_check.rs");
+    let real_lit = format!("{:?}", real.to_string_lossy());
+    let code = format!(
+        r#"use std::ffi::OsString;
+use std::process::Command;
+fn main() {{
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.iter().any(|a| a == "-version") {{
+        let status = Command::new({real_lit}).args(args).status().unwrap_or_else(|e| {{
+            eprintln!("args-check: exec 真 ffmpeg 失敗：{{e}}");
+            std::process::exit(127);
+        }});
+        std::process::exit(status.code().unwrap_or(1));
+    }}
+    let mut i = 0;
+    let mut vf = None;
+    while i + 1 < args.len() {{
+        if args[i] == "-vf" {{
+            vf = Some(args[i + 1].to_string_lossy().to_string());
+            break;
+        }}
+        i += 1;
+    }}
+    let vf = match vf {{
+        Some(v) => v,
+        None => {{ eprintln!("args-check: 缺少 -vf"); std::process::exit(2); }}
+    }};
+    let show = vf.find("showinfo");
+    let setpts = vf.find("setpts=N/FRAME_RATE/TB");
+    if show.is_none() || setpts.is_none() || show > setpts {{
+        eprintln!("args-check: filter 缺 showinfo/setpts 或順序錯誤：{{vf}}");
+        std::process::exit(2);
+    }}
+    let status = Command::new({real_lit}).args(args).status().unwrap_or_else(|e| {{
+        eprintln!("args-check: exec 真 ffmpeg 失敗：{{e}}");
+        std::process::exit(127);
+    }});
+    std::process::exit(status.code().unwrap_or(1));
+}}
+"#
+    );
+    std::fs::write(&src, code).unwrap();
+    let out = Command::new("rustc")
+        .args(["--edition", "2021", "-O"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&wrapper)
+        .output()
+        .expect("spawn rustc 編譯 ffmpeg args-check wrapper");
+    assert!(
+        out.status.success(),
+        "rustc 編譯 ffmpeg args-check wrapper 失敗：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    wrapper
+}
+
 fn temp_dir(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -139,10 +205,11 @@ fn generate_frames(dir: &Path, ffmpeg: &Path, want: usize) -> (AvcConfig, Vec<Ve
 
 #[test]
 fn jittered_pts_keep_last_frame_semantics_and_single_output() {
-    let dir = temp_dir("jitter");
-    let ffmpeg = ffmpeg_bin();
+    let dir = temp_dir("jitter with space");
+    let real_ffmpeg = ffmpeg_bin();
+    let ffmpeg = args_check_ffmpeg(&dir, &real_ffmpeg);
     let times = fixture_times();
-    let (avc, frames) = generate_frames(&dir, &ffmpeg, times.len());
+    let (avc, frames) = generate_frames(&dir, &real_ffmpeg, times.len());
     let seg_name = "seg-000000000000.mkv";
     let seg_path = dir.join(seg_name);
     let mut writer = MkvWriter::create(&seg_path, &avc, W, H, 0).unwrap();
@@ -174,8 +241,31 @@ fn jittered_pts_keep_last_frame_semantics_and_single_output() {
         })
         .unwrap();
 
-    // (at_ms, 期望的 actual_ms＝不晚於 at 的最後一幀原始串流時間)
-    let cases = [(0u64, 0u64), (120, 120), (401, 401), (420, 401), (440, 440), (1960, 1920)];
+    // (at_ms, 期望的 actual_ms＝不晚於 at 的最後一幀原始串流時間)。
+    // k50：每個 frame ms 都跑（at 恰等於幀 ms 取該幀），另取幾個兩幀之間的
+    // 時間點（取前一幀）；at = t_end 仍照既有 exclusive 規則退到 t_end-1。
+    let t_end = *times.last().unwrap();
+    // t_end 是 exclusive 右端，snapshot 會先退到 t_end-1，所以最後一幀本身
+    // 不會被選到；其餘每個 frame ms 都取自己。
+    let mut cases: Vec<(u64, u64)> = times
+        .iter()
+        .filter(|&&t| t < t_end)
+        .map(|&t| (t, t))
+        .collect();
+    for pair in times.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if b > a + 1 {
+            cases.push((a + 1, a));
+        }
+    }
+    cases.push((399, 360));
+    cases.push((420, 401));
+    cases.push((439, 401));
+    cases.push((441, 440));
+    cases.push((1959, 1920));
+    cases.push((1960, 1920));
+    cases.sort_unstable();
+    cases.dedup();
     for (at_ms, expected_actual) in cases {
         let output = dir.join(format!("snap-{at_ms}.jpg"));
         let report = snapshot(

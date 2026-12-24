@@ -147,7 +147,6 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
         .at_ms
         .saturating_sub(row.t_start)
         .min(row.t_end.saturating_sub(row.t_start).saturating_sub(1));
-    let offset_secs = offset as f64 / 1000.0;
     let mut cmd = Command::new(&req.ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-nostdin")
@@ -157,9 +156,7 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
         .arg("-i")
         .arg(dir.join(&row.name))
         .arg("-vf")
-        .arg(format!(
-            "select=lte(t\\,{offset_secs:.3}),showinfo,setpts=N/FRAME_RATE/TB"
-        ))
+        .arg(snapshot_filter(offset))
         .arg("-vsync")
         .arg("0")
         .arg("-update")
@@ -178,7 +175,7 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
     }
     if !tmp.exists() {
         return Err(Error::Export(format!(
-            "ffmpeg 回報成功但沒有輸出 JPEG（offset={offset_secs:.3}，段首={}，stderr：{}）",
+            "ffmpeg 回報成功但沒有輸出 JPEG（offset={offset} ms，段首={}，stderr：{}）",
             row.t_start,
             tail(&out.stderr)
         )));
@@ -200,6 +197,15 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
         width,
         height,
     })
+}
+
+/// k50：選幀 filter。`t` 是原串流時間（秒），`*1000` 後以 `offset_ms + 0.5`
+/// 做比較，容忍浮點等值誤差（例如 base 在 at=1400 會因 `lte(t,1.400)` 取到
+/// 1360）：0.5 ms 容差只會納入 <= offset_ms 的整數毫秒幀，不會選到晚於 at 的
+/// 幀；選完仍由 `actual_ms <= at_ms` 的斷言把關。`showinfo` 必須在 `setpts` 之前，
+/// `actual_ms` 才是原串流時間。
+fn snapshot_filter(offset_ms: u64) -> String {
+    format!("select=lte(t*1000\\,{offset_ms}+0.5),showinfo,setpts=N/FRAME_RATE/TB")
 }
 
 struct TempFile(PathBuf);
@@ -313,4 +319,21 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         i += 2 + len;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::snapshot_filter;
+
+    #[test]
+    fn snapshot_filter_has_tolerance_and_showinfo_before_setpts() {
+        let filter = snapshot_filter(1400);
+        assert_eq!(
+            filter,
+            "select=lte(t*1000\\,1400+0.5),showinfo,setpts=N/FRAME_RATE/TB"
+        );
+        let show = filter.find("showinfo").expect("filter 應有 showinfo");
+        let setpts = filter.find("setpts=N/FRAME_RATE/TB").expect("filter 應有 setpts");
+        assert!(show < setpts, "showinfo 必須在 setpts 之前：{filter}");
+    }
 }
