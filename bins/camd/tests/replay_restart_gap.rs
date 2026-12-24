@@ -458,7 +458,9 @@ fn replay_restart_keeps_segment_t_end_at_last_written_nals() {
     // 且非零長的已閉合段；prev 可能是 implicit gap 留下的零長段（t_start ==
     // t_end，如 2003..2003），snap_at = prev_end - 1 會落在更早的段內，所以要
     // 排除零長段後再找。期望 actual = 該段 ffprobe frame pts 中不晚於 offset 的
-    // 最後一幀（offset 依 snapshot 的 exclusive t_end 規則退 1 ms）。
+    // 最後一幀（offset 依 snapshot 的 exclusive t_end 規則退 1 ms）。這裡的
+    // `snap_at <= r.t_end` 是含端點搜尋（與 snapshot 先選段一致），再以
+    // `min(t_end - t_start - 1)` 把落在 exclusive 端點的 offset 收回段內。
     let expected_rows: Vec<_> = index_rows
         .iter()
         .filter(|r| {

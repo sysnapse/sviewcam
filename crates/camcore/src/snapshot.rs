@@ -202,8 +202,8 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
 /// k50：選幀 filter。`t` 是原串流時間（秒），`*1000` 後以 `offset_ms + 0.5`
 /// 做比較，容忍浮點等值誤差（例如 base 在 at=1400 會因 `lte(t,1.400)` 取到
 /// 1360）：0.5 ms 容差只會納入 <= offset_ms 的整數毫秒幀，不會選到晚於 at 的
-/// 幀；選完仍由 `actual_ms <= at_ms` 的斷言把關。`showinfo` 必須在 `setpts` 之前，
-/// `actual_ms` 才是原串流時間。
+/// 幀；選完由呼叫端測試的 `actual_ms <= at_ms` 斷言把關（產品碼本身不 assert）。
+/// `showinfo` 必須在 `setpts` 之前，`actual_ms` 才是原串流時間。
 fn snapshot_filter(offset_ms: u64) -> String {
     format!("select=lte(t*1000\\,{offset_ms}+0.5),showinfo,setpts=N/FRAME_RATE/TB")
 }

@@ -497,7 +497,7 @@ JPEG 解碼）。
 `{seq, wall_ms, frame_ms, stream_now_ms, age_ms, width, height, path, bytes, decode_ms,
 elapsed_ms, sha256}`，其中 `wall_ms` 是相對開始輪詢的 host 單調毫秒、`elapsed_ms` 是該幀
 controller 往返＋JPEG 解碼耗時、`sha256` 是解碼後 RGBA 的雜湊。`live.median_interval_ms`
-是相鄰 `wall_ms` 差的中位數（下中位整數）。瞬時錯誤（`LIVE_STALE`、`NO_FRAME`）會重試到
+是相鄰 `wall_ms` 差的中位數（下中位整數）。瞬時錯誤（`LIVE_STALE`、`NO_FRAME` 且 `reason=no_idr_yet`）會重試到
 `--live-ms` deadline，有畫面時不算失敗（error 維持 `null`）；非瞬時錯誤（`BAD_PARAMS`、
 `BUSY` 等）立即停止並回 `ok:false`、rc=2；一幀都沒有時 deadline 回最後的瞬時錯誤、
 rc=2。`live.error` 與頂層 `error` 都是結構化錯誤；`live.count` 只算成功幀。

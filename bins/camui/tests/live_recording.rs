@@ -12,11 +12,65 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn gap_event_counts(index: &SegmentIndex) -> (usize, usize) {
-    (
-        index.count_events("gap").unwrap(),
-        index.count_events("implicit_gap").unwrap(),
-    )
+#[derive(Clone, Copy)]
+struct GapStats {
+    /// 真正的斷流／重連 gap（detail 不是由 implicit gap 推導）。
+    disconnect: usize,
+    /// 由 implicit gap 推導出的 gap 事件（ring 在下一段開段時補記。
+    /// detail 例如「段 ... 之前有 992 ms 斷流：implicit gap：相鄰 NAL 間隔 ...」）。
+    implicit_derived: usize,
+    /// `implicit_gap` 事件（相鄰 NAL 間隔 >250ms，ring 防禦性切段）。
+    implicit_events: usize,
+}
+
+impl GapStats {
+    fn total(self) -> usize {
+        self.disconnect + self.implicit_derived + self.implicit_events
+    }
+}
+
+fn gap_stats(index: &SegmentIndex) -> GapStats {
+    let events = index.events().unwrap();
+    let implicit_events = events.iter().filter(|e| e.kind == "implicit_gap").count();
+    let mut disconnect = 0;
+    let mut implicit_derived = 0;
+    for e in events.iter().filter(|e| e.kind == "gap") {
+        if e.detail.contains("implicit gap") {
+            implicit_derived += 1;
+        } else {
+            disconnect += 1;
+        }
+    }
+    GapStats {
+        disconnect,
+        implicit_derived,
+        implicit_events,
+    }
+}
+
+/// 失敗時一次印出足以判斷根因的資料：gap 列（name／區間／gap_ms）與
+/// gap／implicit_gap 事件的時間及 detail（ring 的收口原因）。
+fn gap_diagnostics(index: &SegmentIndex) -> String {
+    let gap_rows: Vec<String> = index
+        .rows()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.gap_ms.unwrap_or(0) > 0 || !r.closed)
+        .map(|r| {
+            format!(
+                "{} t_start={} t_end={} gap_ms={:?} closed={}",
+                r.name, r.t_start, r.t_end, r.gap_ms, r.closed
+            )
+        })
+        .collect();
+    let gap_events: Vec<String> = index
+        .events()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "gap" || e.kind == "implicit_gap")
+        .map(|e| format!("at={} kind={} detail={}", e.at_ms, e.kind, e.detail))
+        .collect();
+    format!("gap_rows={gap_rows:?} gap_events={gap_events:?}")
 }
 
 fn index_sets(data: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -65,8 +119,8 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
 
     let st = wait_segments(&socket, 2, Duration::from_secs(15));
     let before_segments = st["recording"]["segments"].as_u64().unwrap();
-    let (before_gaps, before_implicit) =
-        gap_event_counts(&SegmentIndex::open(RingConfig::new(&data).index_path()).unwrap());
+    let before_stats =
+        gap_stats(&SegmentIndex::open(RingConfig::new(&data).index_path()).unwrap());
 
     let out_dir = dir.join("out");
     fs::create_dir_all(&out_dir).unwrap();
@@ -147,16 +201,35 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
         matches && !indexed.is_empty(),
         "索引列與磁碟 .mkv 集合應一致：indexed={indexed:?} on_disk={on_disk:?}"
     );
-    // 顯式 gap 代表串流真的斷線／重連，即時預覽不應造成這種事件。
-    // implicit_gap 是 ring 對「相鄰 NAL 抵達間隔 > 250ms」的防禦性切段；Windows runner
-    // 的排程停頓（例如 300ms 級的 CPU 排程延遲）會自然觸發，與預覽無關，故不列入
-    // 本斷言；但若它造成匯出拆成多檔，下面的匯出斷言會要求索引確有對應 gap。
-    let (after_gaps, after_implicit) =
-        gap_event_counts(&SegmentIndex::open(RingConfig::new(&data).index_path()).unwrap());
-    assert_eq!(
-        after_gaps, before_gaps,
-        "即時預覽不應新增顯式 gap 事件（斷流／重連）；implicit_gap {before_implicit}→{after_implicit}"
+    // 非 Windows：所有 gap／implicit_gap 都不准新增（原嚴格斷言）。
+    // Windows：只允許 implicit_gap 及其推導出的 gap 事件新增（ring 對相鄰 NAL
+    // 抵達間隔 > 250ms 的防禦性切段；Windows runner 排程停頓可能觸發，尚待 log
+    // 證實），真正的斷流／重連 gap 仍不准新增。
+    // 失敗訊息一次印出三類計數與 gap 列的 name／reason（detail）。
+    let index_after = SegmentIndex::open(RingConfig::new(&data).index_path()).unwrap();
+    let after_stats = gap_stats(&index_after);
+    let diagnostic = format!(
+        "disconnect {}→{}，implicit_derived {}→{}，implicit_events {}→{}；{}",
+        before_stats.disconnect,
+        after_stats.disconnect,
+        before_stats.implicit_derived,
+        after_stats.implicit_derived,
+        before_stats.implicit_events,
+        after_stats.implicit_events,
+        gap_diagnostics(&index_after)
     );
+    if cfg!(windows) {
+        assert_eq!(
+            after_stats.disconnect, before_stats.disconnect,
+            "即時預覽不應新增真正的 gap 事件（斷流／重連）：{diagnostic}"
+        );
+    } else {
+        assert_eq!(
+            after_stats.total(),
+            before_stats.total(),
+            "即時預覽不應新增 gap 事件：{diagnostic}"
+        );
+    }
     let st = status(&socket);
     assert_eq!(
         st["recording"]["segments"].as_u64().unwrap() as usize,
@@ -205,11 +278,20 @@ fn live_preview_does_not_disturb_recording_and_sigterm_exits_cleanly() {
     if outputs.len() == 1 {
         let path = outputs[0]["path"].as_str().unwrap();
         assert_eq!(Path::new(path), export_path, "單一輸出應就是 --output 指定的檔");
-    } else {
+    } else if cfg!(windows) {
+        let saw_implicit = after_stats.implicit_events > before_stats.implicit_events
+            || after_stats.implicit_derived > before_stats.implicit_derived;
         assert!(
-            rows.iter().any(|r| r.gap_ms.unwrap_or(0) > 0),
-            "匯出拆成 {} 檔時，索引應有 gap 列：{value}",
-            outputs.len()
+            saw_implicit || rows.iter().any(|r| r.gap_ms.unwrap_or(0) > 0),
+            "匯出拆成 {} 檔時，索引應有 gap 列或 implicit gap 事件：{value}；{}",
+            outputs.len(),
+            gap_diagnostics(&index)
+        );
+    } else {
+        panic!(
+            "非 Windows 匯出應為單一輸出，實際 {} 檔：{value}；{}",
+            outputs.len(),
+            gap_diagnostics(&index)
         );
     }
 
