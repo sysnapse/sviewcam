@@ -28,7 +28,44 @@ case "$ARCH" in
     ;;
 esac
 
+PARENT=$(dirname "$DEST")
+if ! mkdir -p "$PARENT"; then
+  echo "無法建立父目錄 $PARENT" >&2
+  exit 7
+fi
+
+# SIGKILL 無法執行 trap，可能在 $PARENT 留下 .fetch_ffmpeg.old.* 與 staging。
+# 下次啟動時先清掉上次被硬殺留下的 staging；DEST 不存在就先還原一份備份。殘留 backup 等成功安裝或 DEST 已完整時清除。
+for stale_stage in "$PARENT"/.fetch_ffmpeg.stage.*; do
+  [ -d "$stale_stage" ] || continue
+  if ! rm -rf "$stale_stage"; then
+    echo "無法清除殘留 staging：$stale_stage" >&2
+  fi
+done
+for old in "$PARENT"/.fetch_ffmpeg.old.*; do
+  [ -d "$old" ] || continue
+  if [ ! -e "$DEST" ]; then
+    if mv "$old" "$DEST"; then
+      echo "已還原上次中斷留下的備份：$DEST" >&2
+    else
+      echo "無法還原中斷備份 $old；保留原狀" >&2
+    fi
+  fi
+done
+
+remove_stale_backups() {
+  for old in "$PARENT"/.fetch_ffmpeg.old.*; do
+    [ -d "$old" ] || continue
+    if ! rm -rf "$old"; then
+      echo "無法清除殘留備份：$old" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 if [ -x "$DEST/ffmpeg" ] && [ -x "$DEST/ffprobe" ]; then
+  remove_stale_backups || exit 7
   echo "已存在：$DEST/ffmpeg"
   exit 0
 fi
@@ -58,20 +95,47 @@ if [ -d "$DEST" ]; then
   done
 fi
 
-PARENT=$(dirname "$DEST")
-if ! mkdir -p "$PARENT"; then
-  echo "無法建立父目錄 $PARENT" >&2
-  exit 7
-fi
-
 TMP=""
 STAGING=""
 BACKUP=""
+BACKUP_ACTIVE=0
 cleanup() {
-  if [ -n "${TMP:-}" ]; then rm -f "$TMP"; fi
-  if [ -n "${STAGING:-}" ]; then rm -rf "$STAGING"; fi
+  if [ -n "${TMP:-}" ]; then
+    rm -f "$TMP"
+    TMP=""
+  fi
+  if [ -n "${STAGING:-}" ]; then
+    rm -rf "$STAGING"
+    STAGING=""
+  fi
+  if [ -n "${BACKUP:-}" ]; then
+    if [ "${BACKUP_ACTIVE:-0}" = 1 ] && [ ! -e "$DEST" ]; then
+      if mv "$BACKUP" "$DEST"; then
+        echo "已還原中斷備份：$DEST" >&2
+        BACKUP=""
+        BACKUP_ACTIVE=0
+      else
+        echo "還原備份失敗：$BACKUP 仍保留，請手動移回 $DEST" >&2
+      fi
+    else
+      if rm -rf "$BACKUP"; then
+        BACKUP=""
+        BACKUP_ACTIVE=0
+      else
+        echo "無法清除備份：$BACKUP" >&2
+      fi
+    fi
+  fi
+}
+on_signal_exit() {
+  _code=$1
+  cleanup || true
+  exit "$_code"
 }
 trap cleanup EXIT
+trap 'on_signal_exit 129' HUP
+trap 'on_signal_exit 130' INT
+trap 'on_signal_exit 143' TERM
 
 TMP=$(mktemp)
 # staging 必須與 DEST 同一個父目錄，最後才能用 rename 原子替換。
@@ -125,15 +189,19 @@ fi
 if [ -d "$DEST" ]; then
   BACKUP=$(mktemp -d "$PARENT/.fetch_ffmpeg.old.XXXXXX")
   rmdir "$BACKUP"
+  # 先標記為進行中的備份：若在 mv 期間收到 TERM，trap 才能依 DEST 是否存在決定還原或清除。
+  BACKUP_ACTIVE=1
   if ! mv "$DEST" "$BACKUP"; then
     echo "無法備份既有 $DEST；未替換" >&2
     BACKUP=""
+    BACKUP_ACTIVE=0
     exit 7
   fi
   if ! mv "$STAGING" "$DEST"; then
     echo "安裝 $DEST 失敗；還原既有目錄" >&2
     if mv "$BACKUP" "$DEST"; then
       BACKUP=""
+      BACKUP_ACTIVE=0
     else
       echo "還原既有目錄失敗：$BACKUP 仍保留，請手動移回 $DEST" >&2
     fi
@@ -145,6 +213,7 @@ if [ -d "$DEST" ]; then
     exit 7
   fi
   BACKUP=""
+  BACKUP_ACTIVE=0
 else
   if ! mv "$STAGING" "$DEST"; then
     echo "安裝 $DEST 失敗；未建立 $DEST" >&2
@@ -152,4 +221,5 @@ else
   fi
   STAGING=""
 fi
+remove_stale_backups || exit 7
 "$DEST/ffmpeg" -version | head -1
