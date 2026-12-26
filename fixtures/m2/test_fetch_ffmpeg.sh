@@ -7,7 +7,7 @@
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-SCRIPT="$HERE/fetch_ffmpeg.sh"
+SCRIPT=${FETCH_SCRIPT:-"$HERE/fetch_ffmpeg.sh"}
 
 ARCH=$(uname -m | LC_ALL=C tr -d '[:space:]' | LC_ALL=C tr '[:upper:]' '[:lower:]')
 case "$ARCH" in
@@ -123,6 +123,44 @@ EOF
   chmod +x "$BIN/mv"
 }
 
+make_mv_kill_on_backup_stub() {
+  rm -f "$BIN/mv"
+  cat > "$BIN/mv" <<EOF
+#!/bin/sh
+last=""
+for a in "\$@"; do last=\$a; done
+case "\$last" in
+  *".fetch_ffmpeg.old."*)
+    "$REAL_MV" "\$@" || exit \$?
+    kill -9 "\$PPID"
+    exit 0
+    ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+  chmod +x "$BIN/mv"
+}
+
+make_mv_sleep_on_backup_stub() {
+  marker=$1
+  rm -f "$BIN/mv" "$marker"
+  cat > "$BIN/mv" <<EOF
+#!/bin/sh
+last=""
+for a in "\$@"; do last=\$a; done
+case "\$last" in
+  *".fetch_ffmpeg.old."*)
+    "$REAL_MV" "\$@" || exit \$?
+    : > "$marker"
+    sleep 2
+    exit 0
+    ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+  chmod +x "$BIN/mv"
+}
+
 run_script_path() {
   PATH="$1" /bin/sh "$SCRIPT" "$2" > "$WORK/last.out" 2>&1 && RC=0 || RC=$?
   OUT=$(cat "$WORK/last.out")
@@ -153,6 +191,9 @@ expect_no_leftovers() {
   done
   [ -z "$left" ] || fail "$2: 留下暫存：$left"
 }
+
+# 除錯／證據用：SKIP_BASE_CASES=1 可只跑新增 cases；預設仍跑全部 19 cases。
+if [ "${SKIP_BASE_CASES:-0}" != 1 ]; then
 
 # 1) uname 前後空白＋大寫正規化、父目錄不存在先建立、curl 成功、原子安裝
 new_bin
@@ -222,13 +263,9 @@ expect_no_leftovers "$CASE/sha" "sha 不符"
 pass "sha 不符：exit 3、無 DEST、無暫存"
 
 # 7) fallback：unxz 失敗必須如實回傳（即使 tar -xf - 會成功建出檔案）
+# k51：不再 stub sha256sum；使用真 archive 與真 sha256 驗證，避免掩蓋 sha 檢查缺口。
 new_bin
 make_archive_stub curl "$ARCHIVE"
-cat > "$BIN/sha256sum" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-chmod +x "$BIN/sha256sum"
 cat > "$BIN/tar" <<EOF
 #!/bin/sh
 case " \$* " in
@@ -372,4 +409,108 @@ expect_rc 7 "rename 失敗還原"
 expect_no_leftovers "$CASE/rename-restore" "rename 失敗還原"
 pass "rename staging→DEST 失敗且舊 DEST 存在：還原舊目錄、exit 7"
 
+fi
+
+# 16) 壞 archive＋sha256 不符：必須在 fallback 前 exit 3，且不得呼叫 unxz
+case16() {
+  new_bin
+  make_archive_stub curl "$CORRUPT"
+  cat > "$BIN/unxz" <<EOF
+#!/bin/sh
+: > "$BIN/unxz-called"
+exit 1
+EOF
+  chmod +x "$BIN/unxz"
+  DEST="$CASE/bad-sha/ff"
+  run_script "bad-sha-before-fallback" "$BIN" "$DEST"
+  expect_rc 3 "壞 archive sha 檢查先於 fallback"
+  [ -e "$BIN/unxz-called" ] && fail "壞 archive sha 檢查先於 fallback: 不應進到 unxz fallback"
+  [ ! -e "$DEST" ] || fail "壞 archive sha 檢查先於 fallback: 不應建立 DEST"
+  expect_no_leftovers "$CASE/bad-sha" "壞 archive sha 檢查先於 fallback"
+  pass "壞 archive：sha256 驗證失敗先於 fallback，exit 3、不呼叫 unxz"
+}
+
+# 17) TERM 中斷替換（DEST→BACKUP 後、STAGING→DEST 前）：trap 必須還原舊 DEST、不留暫存
+case17() {
+  new_bin
+  make_archive_stub curl "$ARCHIVE"
+  DEST="$CASE/term/ff"
+  mkdir -p "$DEST"
+  printf 'ORIGINAL-HALF\n' > "$DEST/ffmpeg"
+  marker="$BIN/backup-moved"
+  make_mv_sleep_on_backup_stub "$marker"
+  # 用 exec 讓 $! 就是腳本 shell 的 PID（避免只對背景子 shell 送 TERM）。
+  ( PATH="$BIN:$PATH"; exec /bin/sh "$SCRIPT" "$DEST" ) > "$CASE/out" 2>&1 &
+  pid=$!
+  i=0
+  while [ ! -f "$marker" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if [ ! -f "$marker" ]; then
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "TERM 還原: 替換未進行到備份階段（marker 未出現）"
+  fi
+  kill -TERM "$pid"
+  wait "$pid" && RC=0 || RC=$?
+  OUT=$(cat "$CASE/out")
+  expect_rc 143 "TERM 還原"
+  [ -f "$DEST/ffmpeg" ] || fail "TERM 還原: 舊 DEST 沒還原；輸出：$OUT"
+  [ "$(cat "$DEST/ffmpeg")" = ORIGINAL-HALF ] || fail "TERM 還原: 舊內容改變；輸出：$OUT"
+  [ ! -e "$DEST/ffprobe" ] || fail "TERM 還原: 不應混入新檔"
+  expect_no_leftovers "$CASE/term" "TERM 還原"
+  pass "TERM 中斷替換：還原舊 DEST、exit 143、無暫存"
+}
+
+# 18) SIGKILL 中斷替換：當下可留 .old.* 備份（trap 不能跑）；下次執行必須還原／收斂並清乾淨
+case18() {
+  new_bin
+  make_archive_stub curl "$ARCHIVE"
+  DEST="$CASE/sigkill/ff"
+  mkdir -p "$DEST"
+  printf 'OLD-HALF\n' > "$DEST/ffmpeg"
+  make_mv_kill_on_backup_stub
+  run_script "sigkill" "$BIN" "$DEST"
+  expect_rc 137 "SIGKILL 中斷"
+  [ ! -e "$DEST" ] || fail "SIGKILL 中斷: 測試前提不成立，DEST 應已被移到備份位置；輸出：$OUT"
+  old_count=$(ls -d "$CASE/sigkill"/.fetch_ffmpeg.old.* 2>/dev/null | wc -l)
+  [ "$old_count" -eq 1 ] || fail "SIGKILL 中斷: 預期留下 1 份 .old.* 備份，實際 $old_count；輸出：$OUT"
+  rm -f "$BIN/mv"
+  run_script "sigkill-rerun" "$BIN" "$DEST"
+  expect_rc 0 "SIGKILL 後重跑"
+  expect_installed "$DEST" "SIGKILL 後重跑"
+  expect_no_leftovers "$CASE/sigkill" "SIGKILL 後重跑"
+  pass "SIGKILL 後重跑：收斂安裝、清除 stale backup、無暫存"
+}
+
+# 19) 啟動 recovery：DEST 不存在但有 stale .old.* 備份，後續下載失敗也要先還原舊 DEST
+case19() {
+  new_bin
+  DEST="$CASE/recover/ff"
+  mkdir -p "$CASE/recover/.fetch_ffmpeg.old.FAKE"
+  printf 'RESTORED-OLD\n' > "$CASE/recover/.fetch_ffmpeg.old.FAKE/ffmpeg"
+  make_fail_stub curl
+  run_script "recover-before-download-fail" "$BIN" "$DEST"
+  expect_rc 6 "啟動 recovery 後下載失敗"
+  [ -f "$DEST/ffmpeg" ] || fail "啟動 recovery: stale backup 未還原成 DEST；輸出：$OUT"
+  [ "$(cat "$DEST/ffmpeg")" = RESTORED-OLD ] || fail "啟動 recovery: 還原內容不符；輸出：$OUT"
+  expect_no_leftovers "$CASE/recover" "啟動 recovery"
+  pass "啟動 recovery：DEST 缺席時先還原 stale backup，下載失敗仍保留舊 DEST"
+}
+
+run_case() {
+  case "$1" in
+    16) case16 ;;
+    17) case17 ;;
+    18) case18 ;;
+    19) case19 ;;
+    *) fail "未知 case：$1" ;;
+  esac
+}
+
+# 預設跑全部新增 cases；除錯時可用 RUN_CASES="17" 只跑指定 case。
+for c in ${RUN_CASES:-16 17 18 19}; do
+  run_case "$c"
+done
 echo "ALL PASS ($TEST_NO cases)"
