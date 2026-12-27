@@ -141,6 +141,74 @@ EOF
   chmod +x "$BIN/mv"
 }
 
+make_mv_fail_restore_stub() {
+  marker=$1
+  rm -f "$BIN/mv" "$marker"
+  cat > "$BIN/mv" <<EOF
+#!/bin/sh
+last=""
+for a in "\$@"; do last=\$a; done
+case "\$last" in
+  *".fetch_ffmpeg.old."*)
+    "$REAL_MV" "\$@" || exit \$?
+    : > "$marker"
+    sleep 2
+    exit 0
+    ;;
+esac
+case "\$1" in
+  *".fetch_ffmpeg.old."*)
+    if [ "\$last" = "$DEST" ]; then exit 1; fi
+    ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+  chmod +x "$BIN/mv"
+}
+
+make_mv_fail_on_stage_stub() {
+  marker=$1
+  rm -f "$BIN/mv" "$marker"
+  cat > "$BIN/mv" <<EOF
+#!/bin/sh
+last=""
+for a in "\$@"; do last=\$a; done
+case "\$1" in
+  *".fetch_ffmpeg.stage."*)
+    if [ "\$last" = "$DEST" ]; then
+      : > "$marker"
+      sleep 2
+      exit 1
+    fi
+    ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+  chmod +x "$BIN/mv"
+}
+
+make_mv_sleep_after_install_stub() {
+  marker=$1
+  rm -f "$BIN/mv" "$marker"
+  cat > "$BIN/mv" <<EOF
+#!/bin/sh
+last=""
+for a in "\$@"; do last=\$a; done
+case "\$1" in
+  *".fetch_ffmpeg.stage."*)
+    if [ "\$last" = "$DEST" ]; then
+      "$REAL_MV" "\$@" || exit \$?
+      : > "$marker"
+      sleep 2
+      exit 0
+    fi
+    ;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+  chmod +x "$BIN/mv"
+}
+
 make_mv_sleep_on_backup_stub() {
   marker=$1
   rm -f "$BIN/mv" "$marker"
@@ -170,6 +238,27 @@ run_script() {
   run_script_path "$2:$PATH" "$3"
 }
 
+run_term_at_marker() {
+  marker=$1
+  desc=$2
+  outfile=$3
+  ( PATH="$BIN:$PATH"; exec /bin/sh "$SCRIPT" "$DEST" ) > "$outfile" 2>&1 &
+  pid=$!
+  i=0
+  while [ ! -f "$marker" ] && [ "$i" -lt 100 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if [ ! -f "$marker" ]; then
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    fail "$desc: 替換未進行到指定階段（marker 未出現）"
+  fi
+  kill -TERM "$pid"
+  wait "$pid" && RC=0 || RC=$?
+  OUT=$(cat "$outfile")
+}
+
 expect_rc() {
   [ "$RC" -eq "$1" ] || fail "$2: rc=$RC（預期 $1）；輸出：$OUT"
 }
@@ -192,7 +281,7 @@ expect_no_leftovers() {
   [ -z "$left" ] || fail "$2: 留下暫存：$left"
 }
 
-# 除錯／證據用：SKIP_BASE_CASES=1 可只跑新增 cases；預設仍跑全部 19 cases。
+# 除錯／證據用：SKIP_BASE_CASES=1 可只跑新增 cases；預設仍跑全部 23 cases。
 if [ "${SKIP_BASE_CASES:-0}" != 1 ]; then
 
 # 1) uname 前後空白＋大寫正規化、父目錄不存在先建立、curl 成功、原子安裝
@@ -499,18 +588,92 @@ case19() {
   pass "啟動 recovery：DEST 缺席時先還原 stale backup，下載失敗仍保留舊 DEST"
 }
 
+# 20) 多份 stale .old.*＋下載失敗：只還原一份 DEST，成功還原後立即清掉其餘 stale 備份
+case20() {
+  new_bin
+  DEST="$CASE/multi-recover/ff"
+  mkdir -p "$CASE/multi-recover/.fetch_ffmpeg.old.AAA" "$CASE/multi-recover/.fetch_ffmpeg.old.ZZZ"
+  printf 'RESTORED-A\n' > "$CASE/multi-recover/.fetch_ffmpeg.old.AAA/ffmpeg"
+  printf 'RESTORED-B\n' > "$CASE/multi-recover/.fetch_ffmpeg.old.ZZZ/ffmpeg"
+  make_fail_stub curl
+  run_script "multi-recover" "$BIN" "$DEST"
+  expect_rc 6 "多份 stale 備份＋下載失敗"
+  [ -f "$DEST/ffmpeg" ] || fail "多份 stale 備份: 沒有還原 DEST；輸出：$OUT"
+  [ "$(cat "$DEST/ffmpeg")" = RESTORED-A ] || fail "多份 stale 備份: 還原的不是 glob 第一份；輸出：$OUT"
+  [ ! -e "$CASE/multi-recover/.fetch_ffmpeg.old.ZZZ" ] || fail "多份 stale 備份: 成功還原後仍殘留其餘 stale backup"
+  expect_no_leftovers "$CASE/multi-recover" "多份 stale 備份＋下載失敗"
+  pass "多份 stale 備份：還原第一份，成功還原後清除其餘 stale backup"
+}
+
+# 21) TERM 落在最後 rename 進行中且 mv 失敗：還原舊 DEST、exit 143
+case21() {
+  new_bin
+  make_archive_stub curl "$ARCHIVE"
+  DEST="$CASE/term-mv-fail/ff"
+  mkdir -p "$DEST"
+  printf 'ORIGINAL-HALF\n' > "$DEST/ffmpeg"
+  marker="$BIN/stage-mv-started"
+  make_mv_fail_on_stage_stub "$marker"
+  run_term_at_marker "$marker" "TERM rename 失敗還原" "$CASE/out"
+  expect_rc 143 "TERM rename 失敗還原"
+  [ -f "$DEST/ffmpeg" ] || fail "TERM rename 失敗還原: 舊 DEST 沒還原；輸出：$OUT"
+  [ "$(cat "$DEST/ffmpeg")" = ORIGINAL-HALF ] || fail "TERM rename 失敗還原: 舊內容改變；輸出：$OUT"
+  [ ! -e "$DEST/ffprobe" ] || fail "TERM rename 失敗還原: 不應混入新檔；輸出：$OUT"
+  expect_no_leftovers "$CASE/term-mv-fail" "TERM rename 失敗還原"
+  pass "TERM 落在 rename 進行中且 mv 失敗：還原舊 DEST、exit 143、無暫存"
+}
+
+# 22) TERM 落在最後 rename 成功後：DEST 已完整，腳本應以 0 收場並清乾淨
+case22() {
+  new_bin
+  make_archive_stub curl "$ARCHIVE"
+  DEST="$CASE/term-mv-ok/ff"
+  mkdir -p "$DEST"
+  printf 'ORIGINAL-HALF\n' > "$DEST/ffmpeg"
+  marker="$BIN/install-renamed"
+  make_mv_sleep_after_install_stub "$marker"
+  run_term_at_marker "$marker" "TERM rename 成功後" "$CASE/out"
+  expect_rc 0 "TERM rename 成功後"
+  expect_installed "$DEST" "TERM rename 成功後"
+  expect_no_leftovers "$CASE/term-mv-ok" "TERM rename 成功後"
+  pass "TERM 落在最後 rename 成功後：DEST 完整、exit 0、無暫存"
+}
+
+# 23) 訊號 cleanup 還原失敗：只印一次訊息、保留備份、exit code 不變
+case23() {
+  new_bin
+  make_archive_stub curl "$ARCHIVE"
+  DEST="$CASE/term-restore-fail/ff"
+  mkdir -p "$DEST"
+  printf 'ORIGINAL-HALF\n' > "$DEST/ffmpeg"
+  marker="$BIN/backup-moved"
+  make_mv_fail_restore_stub "$marker"
+  run_term_at_marker "$marker" "TERM 還原失敗訊息一次" "$CASE/out"
+  expect_rc 143 "TERM 還原失敗訊息一次"
+  msg_count=$(grep -c "還原備份失敗" "$CASE/out" || true)
+  [ "$msg_count" -eq 1 ] || fail "TERM 還原失敗訊息一次: 還原失敗訊息應只出現 1 次，實際 $msg_count；輸出：$OUT"
+  [ ! -e "$DEST" ] || fail "TERM 還原失敗訊息一次: 還原失敗後不應出現 DEST；輸出：$OUT"
+  old_count=$(ls -d "$CASE/term-restore-fail"/.fetch_ffmpeg.old.* 2>/dev/null | wc -l)
+  [ "$old_count" -eq 1 ] || fail "TERM 還原失敗訊息一次: 應保留 1 份備份，實際 $old_count；輸出：$OUT"
+  pass "訊號 cleanup 還原失敗：訊息只印一次、保留備份、exit 143"
+}
+
 run_case() {
   case "$1" in
     16) case16 ;;
     17) case17 ;;
     18) case18 ;;
     19) case19 ;;
+    20) case20 ;;
+    21) case21 ;;
+    22) case22 ;;
+    23) case23 ;;
     *) fail "未知 case：$1" ;;
   esac
 }
 
 # 預設跑全部新增 cases；除錯時可用 RUN_CASES="17" 只跑指定 case。
-for c in ${RUN_CASES:-16 17 18 19}; do
+for c in ${RUN_CASES:-16 17 18 19 20 21 22 23}; do
   run_case "$c"
 done
 echo "ALL PASS ($TEST_NO cases)"

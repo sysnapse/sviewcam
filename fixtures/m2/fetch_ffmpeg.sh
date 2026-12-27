@@ -42,17 +42,6 @@ for stale_stage in "$PARENT"/.fetch_ffmpeg.stage.*; do
     echo "無法清除殘留 staging：$stale_stage" >&2
   fi
 done
-for old in "$PARENT"/.fetch_ffmpeg.old.*; do
-  [ -d "$old" ] || continue
-  if [ ! -e "$DEST" ]; then
-    if mv "$old" "$DEST"; then
-      echo "已還原上次中斷留下的備份：$DEST" >&2
-    else
-      echo "無法還原中斷備份 $old；保留原狀" >&2
-    fi
-  fi
-done
-
 remove_stale_backups() {
   for old in "$PARENT"/.fetch_ffmpeg.old.*; do
     [ -d "$old" ] || continue
@@ -63,6 +52,24 @@ remove_stale_backups() {
   done
   return 0
 }
+
+RESTORED=0
+for old in "$PARENT"/.fetch_ffmpeg.old.*; do
+  [ -d "$old" ] || continue
+  if [ ! -e "$DEST" ]; then
+    if mv "$old" "$DEST"; then
+      echo "已還原上次中斷留下的備份：$DEST" >&2
+      RESTORED=1
+    else
+      echo "無法還原中斷備份 $old；保留原狀" >&2
+    fi
+  fi
+done
+# 只有成功還原出一份 DEST 後，其餘 stale 備份才視為多餘並立即清除。
+# 若還原失敗（或 DEST 原本就存在），全部備份保持原狀，不在此時刪除。
+if [ "$RESTORED" = 1 ]; then
+  remove_stale_backups || true
+fi
 
 if [ -x "$DEST/ffmpeg" ] && [ -x "$DEST/ffprobe" ]; then
   remove_stale_backups || exit 7
@@ -99,7 +106,13 @@ TMP=""
 STAGING=""
 BACKUP=""
 BACKUP_ACTIVE=0
+CLEANUP_DONE=0
 cleanup() {
+  # on_signal_exit 會先清理，exit 後的 EXIT trap 不得再跑一次（避免重複訊息）。
+  if [ "${CLEANUP_DONE:-0}" = 1 ]; then
+    return 0
+  fi
+  CLEANUP_DONE=1
   if [ -n "${TMP:-}" ]; then
     rm -f "$TMP"
     TMP=""
@@ -126,9 +139,16 @@ cleanup() {
       fi
     fi
   fi
+  return 0
 }
 on_signal_exit() {
   _code=$1
+  if [ -x "$DEST/ffmpeg" ] && [ -x "$DEST/ffprobe" ]; then
+    # 訊號落在最後 rename 成功後：DEST 已完整，視為安裝成功。
+    cleanup || true
+    remove_stale_backups || true
+    exit 0
+  fi
   cleanup || true
   exit "$_code"
 }
