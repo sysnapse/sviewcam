@@ -449,6 +449,7 @@ pub async fn run(
                             // 這是變異測試 mutantB 逼出來的修正（詳見 README「harness」一節）。
                             // d 為 u16 環形距離：0 = 重複，1 = 連號，大的正數要分辨
                             // 「向前跳很多」與「向後走一點」，以 0xC000 為界（半圈以上算向後）。
+                            let mut deliver = true;
                             match last_seq {
                                 Some(prev) => {
                                     let d = p.seq.wrapping_sub(prev);
@@ -463,10 +464,15 @@ pub async fn run(
                                             lost: lost as u32,
                                             at_ms: clock.now_ms().saturating_sub(t0),
                                         });
+                                        // 缺的 fragment 不會再來：丟掉殘缺 FU-A，別把半個 NAL
+                                        // 送進 sink（寫進 MKV 後就是解碼錯誤）。
+                                        depack.reset();
                                         last_seq = Some(p.seq);
                                     } else if d == 0 || d >= 0xC000 {
                                         // 重複包，或 UDP 亂序送到的舊包（環形距離超過半圈）：
-                                        // 只記方向，不動 mark。
+                                        // 只記方向，不動 mark；payload 也不再送進 depacketizer，
+                                        // 否則重複的 fragment 會讓還原出的 NAL 多一段位元組。
+                                        deliver = false;
                                         rep.out_of_order += 1;
                                     } else {
                                         // 0x4000 <= d < 0xC000：號稱「丟了大半圈」，實際上比較可能是
@@ -480,6 +486,9 @@ pub async fn run(
                             }
 
                             if p.payload_type == 96 {
+                                if !deliver {
+                                    continue;
+                                }
                                 fps.push(p.timestamp, p.marker);
                                 match depack.push(p.payload, p.timestamp) {
                                     Ok(nals) => {
