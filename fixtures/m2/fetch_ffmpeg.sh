@@ -67,6 +67,8 @@ for old in "$PARENT"/.fetch_ffmpeg.old.*; do
 done
 # 只有成功還原出一份 DEST 後，其餘 stale 備份才視為多餘並立即清除。
 # 若還原失敗（或 DEST 原本就存在），全部備份保持原狀，不在此時刪除。
+# 多份 stale 備份依 glob 順序逐一嘗試：前面的 mv 失敗、後面的成功時，只會留下前面那一次的錯誤訊息（當時狀態）；
+# 成功還原出 DEST 後，其餘備份（含前面失敗的那份）由下方 remove_stale_backups 清除。
 if [ "$RESTORED" = 1 ]; then
   remove_stale_backups || true
 fi
@@ -144,9 +146,13 @@ cleanup() {
 on_signal_exit() {
   _code=$1
   if [ -x "$DEST/ffmpeg" ] && [ -x "$DEST/ffprobe" ]; then
-    # 訊號落在最後 rename 成功後：DEST 已完整，視為安裝成功。
+    # 訊號（HUP/INT/TERM）落在最後 rename 成功後：DEST 已完整，一律視為安裝成功。
+    # 但殘留備份清不掉時仍須回報失敗（exit 7），不可假裝成功。
     cleanup || true
-    remove_stale_backups || true
+    if ! remove_stale_backups; then
+      echo "已安裝完整 DEST，但無法清除殘留備份；exit 7" >&2
+      exit 7
+    fi
     exit 0
   fi
   cleanup || true

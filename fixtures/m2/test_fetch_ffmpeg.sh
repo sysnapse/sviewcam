@@ -1,5 +1,5 @@
 #!/bin/sh
-# k48 回歸測試：fetch_ffmpeg.sh 的 uname 正規化、curl/wget 分支、sha 必驗、
+# k48–k53 回歸測試：fetch_ffmpeg.sh 的 uname 正規化、curl/wget 分支、sha 必驗、
 # 解壓 fallback 錯誤回報、同父目錄原子安裝與 DEST 三態／拒換／rename 回復。
 #
 # 需要網路或 FFMPEG_ARCHIVE 指向已下載且 sha256 正確的 7.0.2 靜態 tarball；
@@ -51,6 +51,7 @@ if ! printf '%s  %s\n' "$EXPECT_SHA" "$ARCHIVE" | sha256sum -c - >/dev/null; the
 fi
 
 REAL_MV=$(command -v mv)
+REAL_RM=$(command -v rm)
 REAL_TAR=$(command -v tar)
 REAL_UNXZ=$(command -v unxz 2>/dev/null || true)
 CORRUPT="$WORK/corrupt.tar.xz"
@@ -229,6 +230,33 @@ EOF
   chmod +x "$BIN/mv"
 }
 
+make_mv_fail_source_stub() {
+  fail_src=$1
+  rm -f "$BIN/mv"
+  cat > "$BIN/mv" <<EOF
+#!/bin/sh
+case "\$1" in
+  *"$fail_src") exit 1;;
+esac
+exec "$REAL_MV" "\$@"
+EOF
+  chmod +x "$BIN/mv"
+}
+
+make_rm_fail_old_stub() {
+  rm -f "$BIN/rm"
+  cat > "$BIN/rm" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+  case "\$a" in
+    *".fetch_ffmpeg.old."*) exit 1;;
+  esac
+done
+exec "$REAL_RM" "\$@"
+EOF
+  chmod +x "$BIN/rm"
+}
+
 run_script_path() {
   PATH="$1" /bin/sh "$SCRIPT" "$2" > "$WORK/last.out" 2>&1 && RC=0 || RC=$?
   OUT=$(cat "$WORK/last.out")
@@ -238,10 +266,11 @@ run_script() {
   run_script_path "$2:$PATH" "$3"
 }
 
-run_term_at_marker() {
-  marker=$1
-  desc=$2
-  outfile=$3
+run_signal_at_marker() {
+  sig=$1
+  marker=$2
+  desc=$3
+  outfile=$4
   ( PATH="$BIN:$PATH"; exec /bin/sh "$SCRIPT" "$DEST" ) > "$outfile" 2>&1 &
   pid=$!
   i=0
@@ -254,9 +283,13 @@ run_term_at_marker() {
     wait "$pid" 2>/dev/null || true
     fail "$desc: 替換未進行到指定階段（marker 未出現）"
   fi
-  kill -TERM "$pid"
+  kill -"$sig" "$pid"
   wait "$pid" && RC=0 || RC=$?
   OUT=$(cat "$outfile")
+}
+
+run_term_at_marker() {
+  run_signal_at_marker TERM "$@"
 }
 
 expect_rc() {
@@ -281,7 +314,7 @@ expect_no_leftovers() {
   [ -z "$left" ] || fail "$2: 留下暫存：$left"
 }
 
-# 除錯／證據用：SKIP_BASE_CASES=1 可只跑新增 cases；預設仍跑全部 23 cases。
+# 除錯／證據用：SKIP_BASE_CASES=1 可只跑新增 cases；預設仍跑全部 26 cases。
 if [ "${SKIP_BASE_CASES:-0}" != 1 ]; then
 
 # 1) uname 前後空白＋大寫正規化、父目錄不存在先建立、curl 成功、原子安裝
@@ -658,6 +691,63 @@ case23() {
   pass "訊號 cleanup 還原失敗：訊息只印一次、保留備份、exit 143"
 }
 
+# 24) 訊號落在最後 rename 成功後，但殘留備份 rm 失敗：DEST 已完整仍須 exit 7，不可假裝成功
+case24() {
+  new_bin
+  make_archive_stub curl "$ARCHIVE"
+  DEST="$CASE/term-mv-ok-cleanup-fail/ff"
+  mkdir -p "$DEST"
+  printf 'ORIGINAL-HALF\n' > "$DEST/ffmpeg"
+  marker="$BIN/install-renamed"
+  make_mv_sleep_after_install_stub "$marker"
+  make_rm_fail_old_stub
+  run_term_at_marker "$marker" "TERM rename 成功後清理失敗" "$CASE/out"
+  expect_rc 7 "TERM rename 成功後清理失敗"
+  expect_installed "$DEST" "TERM rename 成功後清理失敗"
+  old_count=$(ls -d "$CASE/term-mv-ok-cleanup-fail"/.fetch_ffmpeg.old.* 2>/dev/null | wc -l)
+  [ "$old_count" -eq 1 ] || fail "TERM rename 成功後清理失敗: 應保留 1 份備份，實際 $old_count；輸出：$OUT"
+  left_stage=$(ls -d "$CASE/term-mv-ok-cleanup-fail"/.fetch_ffmpeg.stage.* 2>/dev/null | wc -l)
+  [ "$left_stage" -eq 0 ] || fail "TERM rename 成功後清理失敗: 不應殘留 staging；輸出：$OUT"
+  pass "訊號落在最後 rename 成功後但清理備份失敗：DEST 完整、exit 7、保留備份"
+}
+
+# 25) HUP 落在最後 rename 成功後：DEST 已完整，所有訊號一律視為安裝成功（exit 0）
+# 註：背景執行的非互動 shell 會忽略 INT，故以同一 trap 路徑的 HUP 驗證。
+case25() {
+  new_bin
+  make_archive_stub curl "$ARCHIVE"
+  DEST="$CASE/hup-mv-ok/ff"
+  mkdir -p "$DEST"
+  printf 'ORIGINAL-HALF\n' > "$DEST/ffmpeg"
+  marker="$BIN/install-renamed"
+  make_mv_sleep_after_install_stub "$marker"
+  run_signal_at_marker HUP "$marker" "HUP rename 成功後" "$CASE/out"
+  expect_rc 0 "HUP rename 成功後"
+  expect_installed "$DEST" "HUP rename 成功後"
+  expect_no_leftovers "$CASE/hup-mv-ok" "HUP rename 成功後"
+  pass "HUP 落在最後 rename 成功後：DEST 完整、exit 0、無暫存"
+}
+
+# 26) 多份 stale：前面的 mv 失敗、後面成功；只留一則失敗訊息，成功還原後清除其餘備份
+case26() {
+  new_bin
+  DEST="$CASE/multi-prefail/ff"
+  mkdir -p "$CASE/multi-prefail/.fetch_ffmpeg.old.AAA" "$CASE/multi-prefail/.fetch_ffmpeg.old.ZZZ"
+  printf 'A-HALF\n' > "$CASE/multi-prefail/.fetch_ffmpeg.old.AAA/ffmpeg"
+  printf 'Z-HALF\n' > "$CASE/multi-prefail/.fetch_ffmpeg.old.ZZZ/ffmpeg"
+  make_mv_fail_source_stub ".fetch_ffmpeg.old.AAA"
+  make_fail_stub curl
+  run_script "multi-prefail" "$BIN" "$DEST"
+  expect_rc 6 "多份 stale 前失敗後成功"
+  [ -f "$DEST/ffmpeg" ] || fail "多份 stale 前失敗後成功: 沒有還原 DEST；輸出：$OUT"
+  [ "$(cat "$DEST/ffmpeg")" = Z-HALF ] || fail "多份 stale 前失敗後成功: 還原的不是後面成功的那份；輸出：$OUT"
+  [ ! -e "$CASE/multi-prefail/.fetch_ffmpeg.old.AAA" ] || fail "多份 stale 前失敗後成功: 成功還原後仍殘留前面失敗的備份"
+  msg_count=$(printf '%s\n' "$OUT" | grep -c "無法還原中斷備份" || true)
+  [ "$msg_count" -eq 1 ] || fail "多份 stale 前失敗後成功: 失敗訊息應只出現 1 次，實際 $msg_count；輸出：$OUT"
+  expect_no_leftovers "$CASE/multi-prefail" "多份 stale 前失敗後成功"
+  pass "多份 stale 前失敗後成功：只留一則失敗訊息、還原成功並清除其餘備份"
+}
+
 run_case() {
   case "$1" in
     16) case16 ;;
@@ -668,12 +758,15 @@ run_case() {
     21) case21 ;;
     22) case22 ;;
     23) case23 ;;
+    24) case24 ;;
+    25) case25 ;;
+    26) case26 ;;
     *) fail "未知 case：$1" ;;
   esac
 }
 
 # 預設跑全部新增 cases；除錯時可用 RUN_CASES="17" 只跑指定 case。
-for c in ${RUN_CASES:-16 17 18 19 20 21 22 23}; do
+for c in ${RUN_CASES:-16 17 18 19 20 21 22 23 24 25 26}; do
   run_case "$c"
 done
 echo "ALL PASS ($TEST_NO cases)"
