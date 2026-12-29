@@ -2,7 +2,7 @@ name: Windows CI
 
 # k41：Windows x86_64 建置與全 workspace 測試（named pipe 傳輸層、headless e2e）。
 # k54：FFmpeg-Builds 的每日 autobuild 只保留數天（dated tag 已被清掉，404），
-# 改用 gyan.dev 的固定版本套件（GitHub release 9.0.2），URL 與 sha256 一起釘死；
+# 改用 gyan.dev 的固定版本套件（GitHub release 8.1.2，與原 8.1.4 同系列，保留 `-vsync`），URL 與 sha256 一起釘死；
 # 升級時改 release tag、檔名與 sha256 三處。
 on:
   push:
@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip
-  FFMPEG_SHA256: 60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba
+  FFMPEG_URL: https://github.com/GyanD/codexffmpeg/releases/download/8.1.2/ffmpeg-8.1.2-essentials_build.zip
+  FFMPEG_SHA256: db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec
 
 jobs:
   windows:
