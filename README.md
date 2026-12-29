@@ -432,6 +432,8 @@ camd: 相機連線失敗 #1：io: Connection refused (os error 111)；退避 100
 從選點範圍（預設 ±5 秒）匯出（吃 `export` 的進度事件、可取消），以及切片 2 的**即時預覽**
 （按鈕開關，背景序列輪詢 `live_frame`，一次只有一個請求在途，約 250 ms 一幀），與切片 3 的
 **設定頁**（顯示目前保留窗，切換 5／15 分鐘後按「套用」由背景執行緒送 `set_config`，不阻塞 UI）。
+狀態列與時間軸每秒自動重新輪詢 `status`／`list_segments`（不重設目前選點；段被保留窗移除、
+選點超出新範圍時才夾回可回看區間）。
 沒有相機時只要 camd 有已落盤段仍可回看。
 
 ```
@@ -446,7 +448,9 @@ camui --headless [--socket <PATH>] [--output-dir <DIR>]
 - `--output-dir` 預設 `camui-out`（相對目前工作目錄）；預設輸出檔名
   `snapshot-<at_ms>.jpg`、`export-<from>-<to>.mp4`，都在此目錄下。
 - **相對路徑規則**：文字欄／`--output-dir`／`--output` 的相對路徑一律以 camui 的目前工作目錄
-  轉成絕對路徑後才送 camd（camd 要求絕對路徑）；空字串或指向目錄一律拒絕（結構化錯誤，不 panic）。
+  轉成絕對路徑後才送 camd（camd 要求絕對路徑）；文字欄／路徑參數指向目錄時拒絕（結構化錯誤，
+  不 panic）。GUI 截圖／匯出路徑欄清空時退回該操作的預設路徑；命令列 `--output-dir ""`／
+  `--output ""` 由 clap 直接拒絕（rc=2，stdout 無 JSON，不進 headless 固定 JSON 輸出）。
   不存在的中間目錄會建立。
 - 時間軸滑桿拖曳：背景送 snapshot（舊 generation 的回應直接丟棄，慢回應不會覆蓋新選點）；
   取消按鈕送 `cancel`（空 params＝當前任務），或直接關閉視窗／SIGTERM 使 export 連線關閉，
