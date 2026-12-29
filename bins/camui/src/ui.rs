@@ -1,7 +1,8 @@
 //! egui 視窗（切片 1）：時間軸回看、截圖、匯出進度與取消。
 //!
 //! GPU／繪製只在真實桌面負責；CI 只建置本模組並量測 controller 路徑。
-//! 視窗操作一律丟背景執行緒，UI thread 不做阻塞式 IPC；較舊的 snapshot
+//! 狀態與時間軸由背景執行緒每 1 秒重新輪詢；視窗操作一律丟背景執行緒，
+//! UI thread 不做阻塞式 IPC；較舊的 snapshot
 //! 回應由遞增 generation 丟棄，不會覆蓋新選點。關窗時行程結束、IPC 連線
 //! 關閉，camd 依既有 EOF 語義取消正在跑的匯出（不另寫一套取消狀態）。
 
@@ -43,6 +44,8 @@ enum LiveUiState {
 
 enum WorkerMsg {
     Loaded { status: Value, timeline: Timeline },
+    /// k38：週期輪詢到的狀態／時間軸；不重設使用者目前選點（除非已超出範圍）。
+    Refreshed { status: Value, timeline: Timeline },
     Snapshot { seq: u64, result: Result<PreviewResult, String> },
     ExportProgress(Value),
     ExportDone(Result<Value, String>),
@@ -108,34 +111,27 @@ pub struct CamuiApp {
     config_gen: u64,
     config_message: Option<String>,
     config_error: Option<String>,
+    refresh_stop: Arc<AtomicBool>,
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 }
 
 impl CamuiApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>, args: UiArgs) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, args: UiArgs) -> Self {
         let (tx, rx) = mpsc::channel();
-        let socket = args.socket.clone();
-        let output_dir = args.output_dir.clone();
+        let socket0 = args.socket.clone();
+        let output_dir0 = args.output_dir.clone();
         let tx0 = tx.clone();
-        thread::spawn(move || {
-            let mut c = CamuiController::new(socket, output_dir);
-            let status = match c.status() {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = tx0.send(WorkerMsg::Error(e.user_message()));
-                    return;
-                }
-            };
-            match c.timeline() {
-                Ok(timeline) => {
-                    let _ = tx0.send(WorkerMsg::Loaded { status, timeline });
-                }
-                Err(e) => {
-                    let _ = tx0.send(WorkerMsg::Error(e.user_message()));
-                }
-            }
-        });
+        let refresh_stop = Arc::new(AtomicBool::new(false));
+        let stop0 = Arc::clone(&refresh_stop);
+        let repaint = cc.egui_ctx.clone();
+        spawn_refresh_loop(
+            move || fetch_status_timeline(&socket0, &output_dir0),
+            tx0,
+            stop0,
+            move || repaint.request_repaint(),
+            REFRESH_INTERVAL,
+        );
         Self {
             socket: args.socket,
             output_dir: args.output_dir,
@@ -172,6 +168,7 @@ impl CamuiApp {
             config_gen: 0,
             config_message: None,
             config_error: None,
+            refresh_stop,
             rx,
             tx,
         }
@@ -194,6 +191,18 @@ impl CamuiApp {
         self.export_from = from.to_string();
         self.export_to = to.to_string();
         self.export_path = self.default_export_path(from, to).to_string_lossy().to_string();
+    }
+
+    fn apply_timeline_refresh(&mut self, timeline: Timeline) {
+        self.timeline = timeline;
+        if self.timeline.is_empty() {
+            return;
+        }
+        if let Some(ms) = refresh_selection(self.selected_ms, &self.timeline) {
+            if self.selected_ms != Some(ms) {
+                self.set_selection(ms);
+            }
+        }
     }
 
     fn request_snapshot(&mut self, ctx: &egui::Context) {
@@ -434,6 +443,14 @@ impl CamuiApp {
                         // GUI 初始選點用最大可回看點（last_ms 是 exclusive 右端）。
                         self.set_selection(self.timeline.max_selectable_ms());
                     }
+                    self.status_error = None;
+                }
+                WorkerMsg::Refreshed { status, timeline } => {
+                    if let Some(config) = status.get("config").filter(|v| v.is_object()) {
+                        self.config_current = Some(config.clone());
+                    }
+                    self.status = Some(status);
+                    self.apply_timeline_refresh(timeline);
                     self.status_error = None;
                 }
                 WorkerMsg::Snapshot { seq, result } => {
@@ -834,6 +851,82 @@ impl Drop for CamuiApp {
         if let Some(stop) = self.live_stop.take() {
             stop.store(true, Ordering::SeqCst);
         }
+        self.refresh_stop.store(true, Ordering::SeqCst);
+    }
+}
+
+const REFRESH_INTERVAL: Duration = Duration::from_millis(1000);
+
+fn fetch_status_timeline(
+    socket: &std::path::Path,
+    output_dir: &std::path::Path,
+) -> Result<(Value, Timeline), String> {
+    let mut c = CamuiController::new(socket.to_path_buf(), output_dir.to_path_buf());
+    let status = c.status().map_err(|e| e.user_message())?;
+    let timeline = c.timeline().map_err(|e| e.user_message())?;
+    Ok((status, timeline))
+}
+
+/// 週期抓 status/list_segments：第一次成功送 Loaded（初始選點），
+/// 之後送 Refreshed；關窗後 stop 旗標讓執行緒停止。
+fn spawn_refresh_loop<F, R>(
+    mut fetch: F,
+    tx: Sender<WorkerMsg>,
+    stop: Arc<AtomicBool>,
+    repaint: R,
+    interval: Duration,
+) where
+    F: FnMut() -> Result<(Value, Timeline), String> + Send + 'static,
+    R: Fn() + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut loaded_once = false;
+        while !stop.load(Ordering::SeqCst) {
+            match fetch() {
+                Ok((status, timeline)) => {
+                    let msg = if loaded_once {
+                        WorkerMsg::Refreshed { status, timeline }
+                    } else {
+                        loaded_once = true;
+                        WorkerMsg::Loaded { status, timeline }
+                    };
+                    if tx.send(msg).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    if tx.send(WorkerMsg::Error(e)).is_err() {
+                        break;
+                    }
+                }
+            }
+            repaint();
+            wait_or_stop(&stop, interval);
+        }
+    });
+}
+
+fn wait_or_stop(stop: &AtomicBool, total: Duration) {
+    let step = Duration::from_millis(50);
+    let mut waited = Duration::ZERO;
+    while waited < total {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let chunk = step.min(total - waited);
+        thread::sleep(chunk);
+        waited += chunk;
+    }
+}
+
+/// 輪詢合併時間軸時保留仍然有效的選點；超出新範圍才夾回可回看區間。
+fn refresh_selection(selected_ms: Option<u64>, timeline: &Timeline) -> Option<u64> {
+    if timeline.is_empty() {
+        return selected_ms;
+    }
+    match selected_ms {
+        None => Some(timeline.max_selectable_ms()),
+        Some(ms) => timeline.snap_to_available(ms),
     }
 }
 
@@ -846,4 +939,115 @@ pub fn run(args: UiArgs) -> Result<(), String> {
         Box::new(move |cc| Ok(Box::new(CamuiApp::new(cc, args)))),
     )
     .map_err(|e| format!("無法開啟 camui 視窗：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::TimelineSegment;
+
+    fn one_segment(first_ms: u64, last_ms: u64) -> Timeline {
+        Timeline {
+            segments: vec![TimelineSegment {
+                segment_id: "seg-1".to_string(),
+                name: "seg-1.mkv".to_string(),
+                t_start_ms: first_ms,
+                t_end_ms: last_ms,
+                bytes: 0,
+                first_block_keyframe: None,
+                gap_ms: None,
+            }],
+            first_ms,
+            last_ms,
+        }
+    }
+
+    #[test]
+    fn refresh_selection_keeps_valid_and_clamps_expired() {
+        let tl = one_segment(1000, 5000);
+        // 仍在範圍內：不重設使用者選點。
+        assert_eq!(refresh_selection(Some(2000), &tl), Some(2000));
+        // 尚未選點：挑最新可回看點。
+        assert_eq!(refresh_selection(None, &tl), Some(4999));
+        // 超出右端（段被保留窗移除）：夾回最新可回看點。
+        assert_eq!(refresh_selection(Some(9000), &tl), Some(4999));
+        // 早於最早段：夾到最早段起點。
+        assert_eq!(refresh_selection(Some(500), &tl), Some(1000));
+        // 空時間軸：保留原選點，不亂改。
+        assert_eq!(
+            refresh_selection(Some(2000), &Timeline::default()),
+            Some(2000)
+        );
+    }
+
+    #[test]
+    fn refresh_loop_sends_loaded_then_refreshed_and_stops() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls0 = Arc::clone(&calls);
+        spawn_refresh_loop(
+            move || {
+                calls0.fetch_add(1, Ordering::SeqCst);
+                Ok((Value::Null, one_segment(0, 1000)))
+            },
+            tx,
+            Arc::clone(&stop),
+            || {},
+            Duration::from_millis(20),
+        );
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(WorkerMsg::Loaded { .. }) => {}
+            Ok(_) => panic!("第一則應為 Loaded"),
+            Err(e) => panic!("未收到 Loaded：{e}"),
+        }
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(WorkerMsg::Refreshed { .. }) => {}
+            Ok(_) => panic!("第二則應為 Refreshed"),
+            Err(e) => panic!("未收到 Refreshed：{e}"),
+        }
+        stop.store(true, Ordering::SeqCst);
+        // 等執行緒退出後，不應再呼叫 fetch。
+        thread::sleep(Duration::from_millis(150));
+        let settled = calls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(calls.load(Ordering::SeqCst), settled, "stop 後不應再抓取");
+        let _ = rx.try_recv();
+    }
+
+    #[test]
+    fn refresh_loop_reports_error_and_can_recover() {
+        use std::sync::atomic::AtomicUsize;
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls0 = Arc::clone(&calls);
+        spawn_refresh_loop(
+            move || {
+                let n = calls0.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err("camd 尚不可用".to_string())
+                } else {
+                    Ok((Value::Null, Timeline::default()))
+                }
+            },
+            tx,
+            Arc::clone(&stop),
+            || {},
+            Duration::from_millis(10),
+        );
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(WorkerMsg::Error(e)) => assert!(e.contains("camd")),
+            Ok(_) => panic!("第一則應為 Error"),
+            Err(e) => panic!("未收到 Error：{e}"),
+        }
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(WorkerMsg::Loaded { .. }) => {}
+            Ok(_) => panic!("恢复後第二則應為 Loaded"),
+            Err(e) => panic!("未收到 Loaded：{e}"),
+        }
+        stop.store(true, Ordering::SeqCst);
+    }
 }
