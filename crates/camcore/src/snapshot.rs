@@ -147,25 +147,7 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
         .at_ms
         .saturating_sub(row.t_start)
         .min(row.t_end.saturating_sub(row.t_start).saturating_sub(1));
-    let mut cmd = Command::new(&req.ffmpeg);
-    cmd.arg("-hide_banner")
-        .arg("-nostdin")
-        .arg("-loglevel")
-        .arg("info")
-        .arg("-y")
-        .arg("-i")
-        .arg(dir.join(&row.name))
-        .arg("-vf")
-        .arg(snapshot_filter(offset))
-        .arg("-vsync")
-        .arg("0")
-        .arg("-update")
-        .arg("1")
-        .arg("-q:v")
-        .arg("2")
-        .arg("-f")
-        .arg("image2")
-        .arg(&tmp);
+    let cmd = snapshot_command(&req.ffmpeg, &dir.join(&row.name), offset, &tmp);
     let out = run_with_cancel(cmd, req.cancel.as_deref())?;
     if !out.status.success() {
         return Err(Error::Export(format!(
@@ -206,6 +188,31 @@ pub fn snapshot(index: &SegmentIndex, dir: &Path, req: &SnapshotRequest) -> Resu
 /// `showinfo` 必須在 `setpts` 之前，`actual_ms` 才是原串流時間。
 fn snapshot_filter(offset_ms: u64) -> String {
     format!("select=lte(t*1000\\,{offset_ms}+0.5),showinfo,setpts=N/FRAME_RATE/TB")
+}
+
+/// k55：`-vsync` 在 FFmpeg 9 已被移除，`-fps_mode passthrough` 是等價且
+/// FFmpeg 8／9 都接受的寫法。抽出命令建構讓測試直接檢查實際傳給 ffmpeg 的參數。
+fn snapshot_command(ffmpeg: &Path, input: &Path, offset_ms: u64, tmp: &Path) -> Command {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-nostdin")
+        .arg("-loglevel")
+        .arg("info")
+        .arg("-y")
+        .arg("-i")
+        .arg(input)
+        .arg("-vf")
+        .arg(snapshot_filter(offset_ms))
+        .arg("-fps_mode")
+        .arg("passthrough")
+        .arg("-update")
+        .arg("1")
+        .arg("-q:v")
+        .arg("2")
+        .arg("-f")
+        .arg("image2")
+        .arg(tmp);
+    cmd
 }
 
 struct TempFile(PathBuf);
@@ -323,7 +330,8 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::snapshot_filter;
+    use super::{snapshot_command, snapshot_filter};
+    use std::path::Path;
 
     #[test]
     fn snapshot_filter_has_tolerance_and_showinfo_before_setpts() {
@@ -335,5 +343,28 @@ mod tests {
         let show = filter.find("showinfo").expect("filter 應有 showinfo");
         let setpts = filter.find("setpts=N/FRAME_RATE/TB").expect("filter 應有 setpts");
         assert!(show < setpts, "showinfo 必須在 setpts 之前：{filter}");
+    }
+
+    #[test]
+    fn snapshot_command_uses_fps_mode_instead_of_removed_vsync() {
+        let cmd = snapshot_command(
+            Path::new("ffmpeg"),
+            Path::new("segment.mkv"),
+            1400,
+            Path::new("snapshot.jpg"),
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-fps_mode" && pair[1] == "passthrough"),
+            "快照命令應使用 FFmpeg 8／9 都接受的 -fps_mode passthrough：{args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "-vsync"),
+            "快照命令不得再使用 FFmpeg 9 已移除的 -vsync：{args:?}"
+        );
     }
 }
